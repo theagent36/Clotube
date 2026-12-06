@@ -21,8 +21,8 @@ android {
         applicationId = "com.clotube.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "4.3"
+        versionCode = 27
+        versionName = "4.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -88,7 +88,7 @@ android {
             if (releaseConfig != null && releaseConfig.storeFile != null && releaseConfig.storeFile!!.exists()) {
                 signingConfig = releaseConfig
             } else {
-                signingConfig = signingConfigs.getByName("debug")
+                throw GradleException("Release signingConfig missing or production keystore file not found; refusing to fall back to debug signing.")
             }
         }
         debug {

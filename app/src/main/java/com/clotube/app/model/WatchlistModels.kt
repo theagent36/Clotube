@@ -96,7 +96,18 @@ data class WatchlistEntry(
 
     companion object {
         fun fromJsonObject(obj: JSONObject): WatchlistEntry? {
-            val id = obj.optString("id", "").trim()
+            val rawId = obj.optString("id", "").trim()
+            val rawDriveId = obj.optString("driveId").ifBlank {
+                obj.optString("drive_id", "")
+            }.trim()
+            val id = when {
+                rawDriveId.isNotBlank() &&
+                    !com.clotube.app.data.WatchlistManager.isTemporaryExternalId(rawDriveId) &&
+                    (rawId.isBlank() || com.clotube.app.data.WatchlistManager.isTemporaryExternalId(rawId)) -> rawDriveId
+                rawId.isNotBlank() -> rawId
+                rawDriveId.isNotBlank() -> rawDriveId
+                else -> ""
+            }
             if (id.isEmpty()) return null
 
             val rawTitle = obj.optString("title", "").trim()

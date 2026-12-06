@@ -282,8 +282,9 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 withTimeoutOrNull(6_000L) {
-                    DriveWatchlistSync.getInstance(getApplication()).pullFromCloud(force = false)
+                    DriveWatchlistSync.getInstance(getApplication()).pullFromCloud(force = true)
                 }
+                reconcileWatchedMoviesToWatchlistAsync()
             } catch (_: Exception) {}
         }
     }
@@ -404,7 +405,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                 val savedProgress = playbackHistoryManager.getProgressSync(fileId)
                 val totalDuration = if (savedProgress != null && savedProgress.durationMs > 0L) savedProgress.durationMs else (movie?.durationMs ?: 0L)
                 val isCompletedOrNearEof = (savedProgress != null && (
-                    savedProgress.progressFraction >= 0.95f ||
+                    savedProgress.progressFraction >= 0.90f ||
                     (totalDuration > 0L && savedProgress.positionMs >= totalDuration - 30_000L)
                 ))
                 if (isCompletedOrNearEof || savedProgress == null || savedProgress.positionMs <= 2000L) {
@@ -1800,6 +1801,21 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun reconcileWatchedMoviesToWatchlistAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val app = getApplication<Application>()
+                val movies = _moviesList.value.ifEmpty { _moviesState.value.map { it.toMovie() } }
+                val promoted = WatchlistManager.reconcileCompletedMoviesFromHistory(app, movies)
+                if (promoted) {
+                    DriveWatchlistSync.getInstance(app).pushNow()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "reconcileWatchedMoviesToWatchlistAsync warning: ${e.message}")
+            }
+        }
+    }
+
     private val isSyncingFromCloud = java.util.concurrent.atomic.AtomicBoolean(false)
     private val lastCloudSyncTimeMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val CLOUD_SYNC_COOLDOWN_MS = 10_000L
@@ -1818,7 +1834,9 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 lastCloudSyncTimeMs.set(System.currentTimeMillis())
-                playbackHistoryManager.syncFromCloud()
+                playbackHistoryManager.syncFromCloud(force = force)
+                DriveWatchlistSync.getInstance(getApplication()).pullFromCloud(force = force)
+                reconcileWatchedMoviesToWatchlistAsync()
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "syncFromCloud error: ${e.message}")
             } finally {
@@ -3008,6 +3026,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         driveWatchHistorySync.pullFromCloudIfNeeded(force = forceSync)
         viewModelScope.launch(Dispatchers.IO) {
             DriveWatchlistSync.getInstance(getApplication()).syncBidirectional(force = false)
+            reconcileWatchedMoviesToWatchlistAsync()
         }
         catalogLoadingJob?.cancel()
         catalogLoadingJob = viewModelScope.launch(Dispatchers.IO) {

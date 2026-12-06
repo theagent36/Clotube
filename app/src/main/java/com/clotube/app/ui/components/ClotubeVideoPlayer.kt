@@ -175,10 +175,57 @@ fun ClotubeVideoPlayer(
     modifier: Modifier = Modifier
 ) {
     if (movie != null) {
+        val movieContext = LocalContext.current.applicationContext
         val movieTitle = movie.title.ifBlank { movie.displayTitle }.ifBlank { "Playing Movie" }
+        val movieThumb = movie.thumbnailUrl.takeIf { it.isNotBlank() } ?: movie.fallbackThumbnailUrl.takeIf { it.isNotBlank() }
         val activePlayer = remember(movie.id, viewModel) {
             viewModel.vlcPlayerManager.getOrCreateMediaPlayer()
         }
+        var movieLastValidPosMs by remember(movie.id) { mutableLongStateOf(startPositionMs.coerceAtLeast(0L)) }
+        var movieLastValidDurMs by remember(movie.id) { mutableLongStateOf(movie.durationMs.coerceAtLeast(0L)) }
+        var hasMarkedMovieCompleted by remember(movie.id) { mutableStateOf(false) }
+
+        fun commitMovieCompletion(finalDurMs: Long) {
+            if (hasMarkedMovieCompleted) return
+            hasMarkedMovieCompleted = true
+            val safeDur = finalDurMs.coerceAtLeast(movie.durationMs).coerceAtLeast(1000L)
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+                try {
+                    viewModel.playbackHistoryManager.markCompleted(
+                        fileId = movie.id,
+                        title = movieTitle,
+                        durationMs = safeDur,
+                        isSeries = false,
+                        thumbnailUrl = movieThumb
+                    )
+                    com.clotube.app.data.DriveSyncWorker.enqueue(movieContext)
+                } catch (_: Throwable) {}
+            }
+        }
+
+        fun persistMoviePauseOrStop(currentPos: Long, currentDur: Long, lastPos: Long, lastDur: Long) {
+            val finalPos = currentPos.takeIf { it > 0L } ?: lastPos.takeIf { it > 0L } ?: movieLastValidPosMs
+            val finalDur = currentDur.takeIf { it > 0L } ?: lastDur.takeIf { it > 0L } ?: movieLastValidDurMs.coerceAtLeast(movie.durationMs)
+            if (finalPos > 0L) movieLastValidPosMs = finalPos
+            if (finalDur > 0L) movieLastValidDurMs = maxOf(movieLastValidDurMs, finalDur)
+
+            if (finalDur > 0L && finalPos >= (finalDur * 0.90f)) {
+                commitMovieCompletion(finalDur)
+            } else if (finalPos > 1000L && finalDur > 0L && !hasMarkedMovieCompleted) {
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+                    try {
+                        viewModel.playbackHistoryManager.saveMoviePlaybackState(
+                            fileId = movie.id,
+                            title = movieTitle,
+                            positionMs = finalPos,
+                            durationMs = finalDur,
+                            thumbnailUrl = movieThumb
+                        )
+                    } catch (_: Throwable) {}
+                }
+            }
+        }
+
         LaunchedEffect(activePlayer) {
             viewModel.registerActivePlayer(activePlayer)
             onPlayerCreated?.invoke(activePlayer)
@@ -192,12 +239,32 @@ fun ClotubeVideoPlayer(
             fallbackDurationMs = movie.durationMs,
             modifier = modifier,
             isInitiallyFullscreen = true,
+            onPlaybackTimeUpdated = { posMs, durMs ->
+                if (posMs > 0L) movieLastValidPosMs = posMs
+                if (durMs > 0L) movieLastValidDurMs = maxOf(movieLastValidDurMs, durMs)
+            },
+            onPlaybackPauseOrStop = { curPos, curDur, lastPos, lastDur ->
+                persistMoviePauseOrStop(curPos, curDur, lastPos, lastDur)
+            },
+            onPlaybackEndedWithMetrics = { lastPos, lastDur ->
+                val resolvedDur = maxOf(lastDur, movieLastValidDurMs, movie.durationMs, lastPos, 1000L)
+                commitMovieCompletion(resolvedDur)
+            },
             onReloadMedia = { startMs ->
+                if (startMs == 0L) {
+                    hasMarkedMovieCompleted = false
+                    movieLastValidPosMs = 0L
+                }
                 viewModel.prepareAndPlayMovie(movie.id, startMs)
             },
             onPlayerCreated = onPlayerCreated,
             onToggleFullscreen = onToggleFullscreen,
-            onNavigateBack = onClosePlayer
+            onNavigateBack = {
+                val curPos = activePlayer.safeCall(0L) { time }
+                val curDur = activePlayer.safeCall(0L) { length }
+                persistMoviePauseOrStop(curPos, curDur, movieLastValidPosMs, movieLastValidDurMs)
+                onClosePlayer()
+            }
         )
     } else if (episode != null) {
         ClotubeVideoPlayer(
@@ -846,6 +913,9 @@ fun ClotubeVideoPlayer(
     onFullscreenChanged: ((Boolean) -> Unit)? = null,
     onIsPlayingChanged: ((Boolean) -> Unit)? = null,
     onPlaybackEnded: (() -> Unit)? = null,
+    onPlaybackTimeUpdated: ((posMs: Long, durMs: Long) -> Unit)? = null,
+    onPlaybackPauseOrStop: ((currentPosMs: Long, currentDurMs: Long, lastPosMs: Long, lastDurMs: Long) -> Unit)? = null,
+    onPlaybackEndedWithMetrics: ((lastPosMs: Long, lastDurMs: Long) -> Unit)? = null,
     onReloadMedia: ((startPositionMs: Long) -> Unit)? = null,
     onPlayerCreated: ((MediaPlayer) -> Unit)? = null,
     onSurfaceReady: (() -> Unit)? = null,
@@ -956,6 +1026,9 @@ fun ClotubeVideoPlayer(
     val currentOnNextEpisode by rememberUpdatedState(onNextEpisode)
     val currentOnPreviousEpisode by rememberUpdatedState(onPreviousEpisode)
     val currentOnPlaybackEnded by rememberUpdatedState(onPlaybackEnded)
+    val currentOnPlaybackTimeUpdated by rememberUpdatedState(onPlaybackTimeUpdated)
+    val currentOnPlaybackPauseOrStop by rememberUpdatedState(onPlaybackPauseOrStop)
+    val currentOnPlaybackEndedWithMetrics by rememberUpdatedState(onPlaybackEndedWithMetrics)
     val currentOnReloadMedia by rememberUpdatedState(onReloadMedia)
     val currentOnSurfaceReady by rememberUpdatedState(onSurfaceReady)
     val currentOnIsPlayingChanged by rememberUpdatedState(onIsPlayingChanged)
@@ -1073,6 +1146,10 @@ fun ClotubeVideoPlayer(
     var durationMs by remember(mediaPlayer) {
         val len = mediaPlayer.safeCall(0L) { length }
         mutableLongStateOf(if (len > 0L) len else fallbackDurationMs)
+    }
+    var lastValidDurationMs by remember(mediaPlayer) {
+        val len = mediaPlayer.safeCall(0L) { length }
+        mutableLongStateOf(maxOf(len, fallbackDurationMs).coerceAtLeast(0L))
     }
     var isPlaybackEnded by remember(mediaPlayer) { mutableStateOf(false) }
     var hasStartedOnce by remember(mediaPlayer) { mutableStateOf(false) }
@@ -1429,7 +1506,14 @@ fun ClotubeVideoPlayer(
                     mediaPlayer.safeCall(Unit) {
                         if (isPlaying) pause()
                     }
-                    lastValidPositionMs = mediaPlayer.safeCall(lastValidPositionMs) { time.coerceAtLeast(0L) }
+                    val pauseTime = mediaPlayer.safeCall(0L) { time }
+                    val pauseDur = mediaPlayer.safeCall(0L) { length }
+                    if (pauseTime > 0L) lastValidPositionMs = pauseTime
+                    if (pauseDur > 0L) {
+                        durationMs = pauseDur
+                        lastValidDurationMs = maxOf(lastValidDurationMs, pauseDur)
+                    }
+                    currentOnPlaybackPauseOrStop?.invoke(pauseTime, pauseDur, lastValidPositionMs, lastValidDurationMs)
                     isPlaying = false
                     bluetoothAudioKeepAlive.stop()
                 }
@@ -1442,13 +1526,21 @@ fun ClotubeVideoPlayer(
                     seekWatchdogJob?.cancel()
                     seekWatchdogJob = null
                     isBuffering = false
+                    val preStopTime = mediaPlayer.safeCall(0L) { time }
+                    val preStopDur = mediaPlayer.safeCall(0L) { length }
                     mediaPlayer.safeCall(Unit) {
                         if (isPlaying) pause()
                     }
-                    val stopTime = mediaPlayer.safeCall(lastValidPositionMs) { time.coerceAtLeast(0L) }
-                    lastValidPositionMs = stopTime
+                    val stopTime = preStopTime.takeIf { it > 0L }
+                        ?: mediaPlayer.safeCall(lastValidPositionMs) { time.coerceAtLeast(0L) }
+                    if (stopTime > 0L) lastValidPositionMs = stopTime
+                    if (preStopDur > 0L) {
+                        durationMs = preStopDur
+                        lastValidDurationMs = maxOf(lastValidDurationMs, preStopDur)
+                    }
+                    currentOnPlaybackPauseOrStop?.invoke(preStopTime, preStopDur, lastValidPositionMs, lastValidDurationMs)
                     isPlaying = false
-                    sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = stopTime)
+                    sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = lastValidPositionMs)
                     effectiveAudioFocusManager.cancelPendingResume()
                     abandonPlaybackAudioFocus()
                     bluetoothAudioKeepAlive.stop()
@@ -1515,6 +1607,14 @@ fun ClotubeVideoPlayer(
         lifecycleOwner.lifecycle.addObserver(observer)
 
         onDispose {
+            val disposePos = mediaPlayer.safeCall(0L) { time }
+            val disposeDur = mediaPlayer.safeCall(0L) { length }
+            if (disposePos > 0L) lastValidPositionMs = disposePos
+            if (disposeDur > 0L) {
+                durationMs = disposeDur
+                lastValidDurationMs = maxOf(lastValidDurationMs, disposeDur)
+            }
+            currentOnPlaybackPauseOrStop?.invoke(disposePos, disposeDur, lastValidPositionMs, lastValidDurationMs)
             lifecycleOwner.lifecycle.removeObserver(observer)
             effectiveAudioFocusManager.cancelPendingResume()
             abandonPlaybackAudioFocus()
@@ -1572,6 +1672,7 @@ fun ClotubeVideoPlayer(
         currentPositionMs = posMs.coerceAtLeast(0L)
         lastValidPositionMs = posMs.coerceAtLeast(0L)
         durationMs = durMs.coerceAtLeast(0L)
+        lastValidDurationMs = maxOf(durMs, currentFallbackDurationMs, 0L)
     }
 
     // Synchronize LibVLC Events across episode transitions (never detachViews on mediaId change)
@@ -1645,10 +1746,16 @@ fun ClotubeVideoPlayer(
                         isPlaybackEnded = false
                         hasStartedOnce = true
                         val curPos = mediaPlayer.safeCall(currentPositionMs) { time }
+                        val curLen = mediaPlayer.safeCall(0L) { length }
                         if (curPos > 0L) {
                             isFirstFrameRendered = true
                             lastValidPositionMs = curPos
                         }
+                        if (curLen > 0L) {
+                            durationMs = curLen
+                            lastValidDurationMs = maxOf(lastValidDurationMs, curLen)
+                        }
+                        currentOnPlaybackTimeUpdated?.invoke(lastValidPositionMs, lastValidDurationMs)
                         sessionManager.updatePlaybackState(isPlaying = true, currentPositionMs = curPos)
                         if (!isViewsAttached) {
                             vlcVideoLayoutRef?.let { layout ->
@@ -1672,16 +1779,30 @@ fun ClotubeVideoPlayer(
                     isBuffering = false
                     stallWatchdogJob?.cancel()
                     stallWatchdogJob = null
-                    val curPos = mediaPlayer.safeCall(currentPositionMs) { time }
-                    sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = curPos)
+                    val curPos = mediaPlayer.safeCall(0L) { time }
+                    val curLen = mediaPlayer.safeCall(0L) { length }
+                    if (curPos > 0L) lastValidPositionMs = curPos
+                    if (curLen > 0L) {
+                        durationMs = curLen
+                        lastValidDurationMs = maxOf(lastValidDurationMs, curLen)
+                    }
+                    currentOnPlaybackPauseOrStop?.invoke(curPos, curLen, lastValidPositionMs, lastValidDurationMs)
+                    sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = curPos.takeIf { it > 0L } ?: lastValidPositionMs)
                 }
                 MediaPlayer.Event.Stopped -> {
                     isPlaying = false
                     isBuffering = false
                     stallWatchdogJob?.cancel()
                     stallWatchdogJob = null
-                    val curPos = mediaPlayer.safeCall(currentPositionMs) { time }
-                    sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = curPos)
+                    val curPos = mediaPlayer.safeCall(0L) { time }
+                    val curLen = mediaPlayer.safeCall(0L) { length }
+                    if (curPos > 0L) lastValidPositionMs = curPos
+                    if (curLen > 0L) {
+                        durationMs = curLen
+                        lastValidDurationMs = maxOf(lastValidDurationMs, curLen)
+                    }
+                    currentOnPlaybackPauseOrStop?.invoke(curPos, curLen, lastValidPositionMs, lastValidDurationMs)
+                    sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = curPos.takeIf { it > 0L } ?: lastValidPositionMs)
                 }
                 MediaPlayer.Event.TimeChanged -> {
                     stallWatchdogJob?.cancel()
@@ -1690,6 +1811,12 @@ fun ClotubeVideoPlayer(
                     isBuffering = false
                     if (event.timeChanged > 0L) {
                         lastValidPositionMs = event.timeChanged
+                        val curLen = mediaPlayer.safeCall(0L) { length }
+                        if (curLen > 0L) {
+                            durationMs = curLen
+                            lastValidDurationMs = maxOf(lastValidDurationMs, curLen)
+                        }
+                        currentOnPlaybackTimeUpdated?.invoke(lastValidPositionMs, lastValidDurationMs)
                         isPlaying = true
                         hasStartedOnce = true
                         isFirstFrameRendered = true
@@ -1717,6 +1844,8 @@ fun ClotubeVideoPlayer(
                 MediaPlayer.Event.LengthChanged -> {
                     if (event.lengthChanged > 0L) {
                         durationMs = event.lengthChanged
+                        lastValidDurationMs = maxOf(lastValidDurationMs, event.lengthChanged)
+                        currentOnPlaybackTimeUpdated?.invoke(lastValidPositionMs, lastValidDurationMs)
                     }
                 }
                 MediaPlayer.Event.ESAdded,
@@ -1726,7 +1855,10 @@ fun ClotubeVideoPlayer(
                 MediaPlayer.Event.EndReached,
                 MediaPlayer.Event.EncounteredError -> {
                     val playerLen = mediaPlayer.safeCall(0L) { length }
-                    val totalDur = if (durationMs > 0L) durationMs else if (playerLen > 0L) playerLen else currentFallbackDurationMs
+                    val totalDur = maxOf(lastValidDurationMs, durationMs, playerLen, currentFallbackDurationMs).coerceAtLeast(0L)
+                    if (totalDur > 0L) {
+                        lastValidDurationMs = totalDur
+                    }
                     val isPrematureEof = totalDur > 0L && lastValidPositionMs > 0L && lastValidPositionMs < (totalDur - 15_000L)
                     Log.d("ClotubePlayer", "Event ${if (event.type == MediaPlayer.Event.EndReached) "EndReached" else "EncounteredError"} for $currentMediaId, totalDur=$totalDur, lastValidPositionMs=$lastValidPositionMs, isPrematureEof=$isPrematureEof, hasStartedOnce=$hasStartedOnce")
 
@@ -1769,6 +1901,10 @@ fun ClotubeVideoPlayer(
                         hasEnded = true
                         val endPos = mediaPlayer.safeCall(currentPositionMs) { time }
                         sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = endPos)
+                        val hadValidPlayback = hasStartedOnce || isFirstFrameRendered || (totalDur > 0L && lastValidPositionMs >= totalDur * 0.90f)
+                        if (hadValidPlayback) {
+                            currentOnPlaybackEndedWithMetrics?.invoke(lastValidPositionMs, totalDur)
+                        }
                         currentOnPlaybackEnded?.invoke()
                     }
                 }

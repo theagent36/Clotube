@@ -30,16 +30,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Bookmarks
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tv
@@ -147,6 +150,10 @@ fun WatchlistScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
+    val prefs = remember {
+        context.getSharedPreferences("clotube_watchlist_prefs", android.content.Context.MODE_PRIVATE)
+    }
+    var isListView by remember { mutableStateOf(prefs.getBoolean("is_list_view", false)) }
 
     // Observe reactive revision state: instantaneous recomposition upon any mutation
     val revision = WatchlistManager.watchlistRevision
@@ -157,6 +164,44 @@ fun WatchlistScreen(
     // Bottom Sheet targets
     var itemForBottomSheet by remember { mutableStateOf<WatchlistEntry?>(null) }
     var itemForExternalSheet by remember { mutableStateOf<WatchlistEntry?>(null) }
+
+    fun handleItemClick(item: ResolvedWatchlistCardItem) {
+        if (item.isInDrive) {
+            if (item.entry.mediaType == WatchlistMediaType.SERIES || item.matchedDriveSeries != null) {
+                val effectiveId = item.matchedDriveSeries?.id ?: item.entry.id
+                val effectiveTitle = item.matchedDriveSeries?.title ?: item.entry.title
+                onSeriesSelected(item.entry.copy(id = effectiveId, title = effectiveTitle))
+            } else {
+                val effectiveId = item.matchedDriveMovie?.id ?: item.entry.id
+                val effectiveTitle = item.matchedDriveMovie?.title ?: item.entry.title
+                onMovieSelected(item.entry.copy(id = effectiveId, title = effectiveTitle))
+            }
+        } else {
+            itemForExternalSheet = item.entry
+        }
+    }
+
+    fun updateEntryStatus(targetEntry: WatchlistEntry, newStatus: WatchlistStatus) {
+        val matchedMovie = if (targetEntry.mediaType == WatchlistMediaType.MOVIE) {
+            DriveCatalogMatcher.findMatchingDriveMovie(moviesList, targetEntry.id, targetEntry.title)
+        } else null
+        val matchedSeries = if (targetEntry.mediaType == WatchlistMediaType.SERIES) {
+            DriveCatalogMatcher.findMatchingDriveSeries(seriesList, targetEntry.id, targetEntry.title)
+        } else null
+        val canonicalId = matchedMovie?.id ?: matchedSeries?.id ?: targetEntry.id
+
+        WatchlistManager.setStatus(
+            context = context,
+            id = canonicalId,
+            title = targetEntry.title,
+            mediaType = targetEntry.mediaType,
+            status = newStatus,
+            posterUrl = targetEntry.posterUrl,
+            backdropUrl = targetEntry.backdropUrl,
+            year = targetEntry.year,
+            genre = targetEntry.genre
+        )
+    }
 
     // Single-pass asynchronous matching running on Dispatchers.Default with O(1) indexed lookups
     val watchlistUiData by produceState(
@@ -337,31 +382,57 @@ fun WatchlistScreen(
                     )
                 }
 
-                IconButton(
-                    onClick = {
-                        if (!isSyncing) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            coroutineScope.launch {
-                                isSyncing = true
-                                DriveWatchlistSync.getInstance(context).syncBidirectional(force = true)
-                                isSyncing = false
-                            }
-                        }
-                    },
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(SurfaceElevated)
-                        .border(BorderStroke(0.5.dp, SurfaceBorder), CircleShape)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Sync,
-                        contentDescription = "Sync Watchlist",
-                        tint = if (isSyncing) AccentBlue else TextSecondary,
+                    IconButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val nextMode = !isListView
+                            isListView = nextMode
+                            prefs.edit().putBoolean("is_list_view", nextMode).apply()
+                        },
                         modifier = Modifier
-                            .size(20.dp)
-                            .then(if (isSyncing) Modifier.rotate(syncRotation) else Modifier)
-                    )
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF161B26))
+                            .border(BorderStroke(1.dp, Color(0x1FFFFFFF)), CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = if (!isListView) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
+                            contentDescription = if (!isListView) "Switch to List View" else "Switch to Grid View",
+                            tint = if (!isListView) Color.White else Color(0xFF3877EE),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            if (!isSyncing) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                coroutineScope.launch {
+                                    isSyncing = true
+                                    DriveWatchlistSync.getInstance(context).syncBidirectional(force = true)
+                                    isSyncing = false
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF161B26))
+                            .border(BorderStroke(1.dp, Color(0x1FFFFFFF)), CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Sync,
+                            contentDescription = "Sync Watchlist",
+                            tint = if (isSyncing) AccentBlue else TextSecondary,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .then(if (isSyncing) Modifier.rotate(syncRotation) else Modifier)
+                        )
+                    }
                 }
             }
 
@@ -476,6 +547,31 @@ fun WatchlistScreen(
                         )
                     }
                 }
+            } else if (isListView) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 110.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(resolvedItems, key = { it.dedupKey }) { item ->
+                        WatchlistListRowCard(
+                            entry = item.entry,
+                            isInDrive = item.isInDrive,
+                            matchingDrivePoster = item.liveDrivePoster,
+                            onCardClick = { handleItemClick(item) },
+                            onSelectStatus = { newStatus ->
+                                if (item.entry.status != newStatus) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    updateEntryStatus(item.entry, newStatus)
+                                }
+                            },
+                            onRemoveClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                updateEntryStatus(item.entry, WatchlistStatus.UNWATCHED)
+                            }
+                        )
+                    }
+                }
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
@@ -489,22 +585,7 @@ fun WatchlistScreen(
                             entry = item.entry,
                             isInDrive = item.isInDrive,
                             matchingDrivePoster = item.liveDrivePoster,
-                            onCardClick = {
-                                if (item.isInDrive) {
-                                    if (item.entry.mediaType == WatchlistMediaType.SERIES || item.matchedDriveSeries != null) {
-                                        val effectiveId = item.matchedDriveSeries?.id ?: item.entry.id
-                                        val effectiveTitle = item.matchedDriveSeries?.title ?: item.entry.title
-                                        onSeriesSelected(item.entry.copy(id = effectiveId, title = effectiveTitle))
-                                    } else {
-                                        val effectiveId = item.matchedDriveMovie?.id ?: item.entry.id
-                                        val effectiveTitle = item.matchedDriveMovie?.title ?: item.entry.title
-                                        onMovieSelected(item.entry.copy(id = effectiveId, title = effectiveTitle))
-                                    }
-                                } else {
-                                    // External non-Drive item: open safe action bottom sheet
-                                    itemForExternalSheet = item.entry
-                                }
-                            },
+                            onCardClick = { handleItemClick(item) },
                             onBookmarkClick = {
                                 itemForBottomSheet = item.entry
                             }
@@ -524,25 +605,7 @@ fun WatchlistScreen(
                 title = targetEntry.title,
                 currentStatus = targetEntry.status,
                 onSelectStatus = { newStatus ->
-                    val matchedMovie = if (targetEntry.mediaType == WatchlistMediaType.MOVIE) {
-                        DriveCatalogMatcher.findMatchingDriveMovie(moviesList, targetEntry.id, targetEntry.title)
-                    } else null
-                    val matchedSeries = if (targetEntry.mediaType == WatchlistMediaType.SERIES) {
-                        DriveCatalogMatcher.findMatchingDriveSeries(seriesList, targetEntry.id, targetEntry.title)
-                    } else null
-                    val canonicalId = matchedMovie?.id ?: matchedSeries?.id ?: targetEntry.id
-
-                    WatchlistManager.setStatus(
-                        context = context,
-                        id = canonicalId,
-                        title = targetEntry.title,
-                        mediaType = targetEntry.mediaType,
-                        status = newStatus,
-                        posterUrl = targetEntry.posterUrl,
-                        backdropUrl = targetEntry.backdropUrl,
-                        year = targetEntry.year,
-                        genre = targetEntry.genre
-                    )
+                    updateEntryStatus(targetEntry, newStatus)
                 },
                 onDismiss = { itemForBottomSheet = null }
             )
@@ -553,25 +616,7 @@ fun WatchlistScreen(
             ExternalTitleActionBottomSheet(
                 entry = targetEntry,
                 onSelectStatus = { newStatus ->
-                    val matchedMovie = if (targetEntry.mediaType == WatchlistMediaType.MOVIE) {
-                        DriveCatalogMatcher.findMatchingDriveMovie(moviesList, targetEntry.id, targetEntry.title)
-                    } else null
-                    val matchedSeries = if (targetEntry.mediaType == WatchlistMediaType.SERIES) {
-                        DriveCatalogMatcher.findMatchingDriveSeries(seriesList, targetEntry.id, targetEntry.title)
-                    } else null
-                    val canonicalId = matchedMovie?.id ?: matchedSeries?.id ?: targetEntry.id
-
-                    WatchlistManager.setStatus(
-                        context = context,
-                        id = canonicalId,
-                        title = targetEntry.title,
-                        mediaType = targetEntry.mediaType,
-                        status = newStatus,
-                        posterUrl = targetEntry.posterUrl,
-                        backdropUrl = targetEntry.backdropUrl,
-                        year = targetEntry.year,
-                        genre = targetEntry.genre
-                    )
+                    updateEntryStatus(targetEntry, newStatus)
                 },
                 onDismiss = { itemForExternalSheet = null }
             )
@@ -579,21 +624,19 @@ fun WatchlistScreen(
     }
 }
 
-/**
- * Individual 2:3 vertical poster card displayed in WatchlistScreen.
- */
-@Composable
-private fun WatchlistGridCard(
-    entry: WatchlistEntry,
-    isInDrive: Boolean,
-    matchingDrivePoster: String? = null,
-    onCardClick: () -> Unit,
-    onBookmarkClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val context = LocalContext.current
+private data class WatchlistPosterState(
+    val effectiveUrl: String,
+    val cacheKey: String,
+    val onError: () -> Unit,
+    val onSuccess: () -> Unit
+)
 
+@Composable
+private fun rememberWatchlistPosterState(
+    entry: WatchlistEntry,
+    matchingDrivePoster: String?
+): WatchlistPosterState {
+    val context = LocalContext.current
     val initialArtwork = matchingDrivePoster?.ifBlank { null }
         ?: entry.posterUrl.ifBlank { entry.backdropUrl }
 
@@ -606,7 +649,6 @@ private fun WatchlistGridCard(
         else -> ""
     }
 
-    // Auto-resolve fallback artwork via GlobalCatalogSearchEngine / OnlineMetadataResolver
     LaunchedEffect(entry.id, entry.title, imageLoadFailed, initialArtwork) {
         if ((initialArtwork.isNullOrBlank() || imageLoadFailed) && resolvedFallbackPoster.isBlank()) {
             withContext(Dispatchers.IO) {
@@ -654,6 +696,233 @@ private fun WatchlistGridCard(
         }
     }
 
+    val cacheKey = when {
+        matchingDrivePoster != null && (entry.mediaType == WatchlistMediaType.SERIES) -> "series_poster_${entry.id}"
+        matchingDrivePoster != null -> "movie_thumb_${entry.id}"
+        else -> "watchlist_art_${entry.id}"
+    }
+
+    return WatchlistPosterState(
+        effectiveUrl = effectivePosterUrl,
+        cacheKey = cacheKey,
+        onError = { imageLoadFailed = true },
+        onSuccess = { imageLoadFailed = false }
+    )
+}
+
+/**
+ * Desktop-style compact horizontal row card displayed when List View is enabled in WatchlistScreen.
+ */
+@Composable
+private fun WatchlistListRowCard(
+    entry: WatchlistEntry,
+    isInDrive: Boolean,
+    matchingDrivePoster: String? = null,
+    onCardClick: () -> Unit,
+    onSelectStatus: (WatchlistStatus) -> Unit,
+    onRemoveClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val posterState = rememberWatchlistPosterState(entry = entry, matchingDrivePoster = matchingDrivePoster)
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onCardClick),
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFF10141E),
+        border = BorderStroke(1.dp, Color(0x1AFFFFFF))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Left: 2:3 Mini Poster Thumbnail
+            Box(
+                modifier = Modifier
+                    .width(46.dp)
+                    .height(68.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF161C2A)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (posterState.effectiveUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(posterState.effectiveUrl)
+                            .crossfade(180)
+                            .memoryCacheKey(posterState.cacheKey)
+                            .diskCacheKey(posterState.cacheKey)
+                            .build(),
+                        contentDescription = entry.title,
+                        contentScale = ContentScale.Crop,
+                        onError = { posterState.onError() },
+                        onSuccess = { posterState.onSuccess() },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (entry.mediaType == WatchlistMediaType.SERIES) Icons.Rounded.Tv else Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = TextTertiary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            // Right: Metadata & Inline Status Controls
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = entry.title,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val typeLabel = buildString {
+                                append(if (entry.mediaType == WatchlistMediaType.SERIES) "Series" else "Movie")
+                                if (entry.year.isNotBlank()) {
+                                    append(" ")
+                                    append(entry.year)
+                                }
+                            }
+                            Text(
+                                text = typeLabel,
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "•",
+                                color = Color(0xFF475569),
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                text = if (isInDrive) "In Google Drive" else "Not in Drive",
+                                color = if (isInDrive) Color(0xFF3877EE) else Color(0xFF64748B),
+                                fontSize = 11.sp,
+                                fontWeight = if (isInDrive) FontWeight.Medium else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onRemoveClick),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Remove from Watchlist",
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+
+                // Bottom Sub-Row: Inline Status Switcher Pills
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    WatchlistInlineStatusChip(
+                        label = "Watched",
+                        isActive = entry.status == WatchlistStatus.WATCHED,
+                        activeContainerColor = Color(0x2410B981),
+                        activeBorderColor = Color(0x6610B981),
+                        activeTextColor = Color(0xFF34D399),
+                        onClick = { onSelectStatus(WatchlistStatus.WATCHED) }
+                    )
+                    WatchlistInlineStatusChip(
+                        label = "Watch Later",
+                        isActive = entry.status == WatchlistStatus.WATCH_LATER,
+                        activeContainerColor = Color(0x243877EE),
+                        activeBorderColor = Color(0x663877EE),
+                        activeTextColor = Color(0xFF60A5FA),
+                        onClick = { onSelectStatus(WatchlistStatus.WATCH_LATER) }
+                    )
+                    WatchlistInlineStatusChip(
+                        label = "Rewatch",
+                        isActive = entry.status == WatchlistStatus.REWATCH,
+                        activeContainerColor = Color(0x24F59E0B),
+                        activeBorderColor = Color(0x66F59E0B),
+                        activeTextColor = Color(0xFFFBBF24),
+                        onClick = { onSelectStatus(WatchlistStatus.REWATCH) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchlistInlineStatusChip(
+    label: String,
+    isActive: Boolean,
+    activeContainerColor: Color,
+    activeBorderColor: Color,
+    activeTextColor: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = if (isActive) activeContainerColor else Color(0xFF161C2A),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isActive) activeBorderColor else Color(0x14FFFFFF)
+        )
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (isActive) activeTextColor else Color(0xFF64748B),
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+    }
+}
+
+/**
+ * Individual 2:3 vertical poster card displayed in WatchlistScreen.
+ */
+@Composable
+private fun WatchlistGridCard(
+    entry: WatchlistEntry,
+    isInDrive: Boolean,
+    matchingDrivePoster: String? = null,
+    onCardClick: () -> Unit,
+    onBookmarkClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val posterState = rememberWatchlistPosterState(entry = entry, matchingDrivePoster = matchingDrivePoster)
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -673,23 +942,18 @@ private fun WatchlistGridCard(
                 .background(SurfaceElevated)
                 .border(BorderStroke(0.5.dp, SurfaceBorder), RoundedCornerShape(10.dp))
         ) {
-            if (effectivePosterUrl.isNotBlank()) {
-                val cacheKey = when {
-                    matchingDrivePoster != null && (entry.mediaType == WatchlistMediaType.SERIES) -> "series_poster_${entry.id}"
-                    matchingDrivePoster != null -> "movie_thumb_${entry.id}"
-                    else -> "watchlist_art_${entry.id}"
-                }
+            if (posterState.effectiveUrl.isNotBlank()) {
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
-                        .data(effectivePosterUrl)
+                        .data(posterState.effectiveUrl)
                         .crossfade(180)
-                        .memoryCacheKey(cacheKey)
-                        .diskCacheKey(cacheKey)
+                        .memoryCacheKey(posterState.cacheKey)
+                        .diskCacheKey(posterState.cacheKey)
                         .build(),
                     contentDescription = entry.title,
                     contentScale = ContentScale.Crop,
-                    onError = { imageLoadFailed = true },
-                    onSuccess = { imageLoadFailed = false },
+                    onError = { posterState.onError() },
+                    onSuccess = { posterState.onSuccess() },
                     modifier = Modifier.fillMaxSize()
                 )
             } else {

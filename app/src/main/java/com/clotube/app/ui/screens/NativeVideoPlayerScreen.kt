@@ -25,6 +25,9 @@ import com.clotube.app.model.VideoItem
 import com.clotube.app.ui.components.ClotubeVideoPlayer
 import com.clotube.app.ui.components.safeCall
 import com.clotube.app.viewmodel.VideoViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -50,6 +53,9 @@ fun NativeVideoPlayerScreen(
     }
     var resumePositionMs by remember(fileId) { mutableLongStateOf(0L) }
     var isReadyToPlay by remember(fileId) { mutableStateOf(false) }
+    var lastValidPositionMs by remember(fileId) { mutableLongStateOf(0L) }
+    var lastValidDurationMs by remember(fileId) { mutableLongStateOf(movie?.durationMs ?: 0L) }
+    var hasCommittedCompletion by remember(fileId) { mutableStateOf(false) }
 
     val toggleFullscreen: () -> Unit = {
         activity?.let { act ->
@@ -76,18 +82,30 @@ fun NativeVideoPlayerScreen(
         } catch (_: Throwable) {
             0L
         }
+        if (resumePositionMs > 0L) {
+            lastValidPositionMs = resumePositionMs
+        }
 
         val movieThumb = movie?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: movie?.fallbackThumbnailUrl
+        val knownDurationMs = maxOf(
+            movie?.durationMs ?: 0L,
+            viewModel.playbackHistoryManager.getProgressSync(fileId)?.durationMs ?: 0L
+        )
+        if (knownDurationMs > 0L) {
+            lastValidDurationMs = maxOf(lastValidDurationMs, knownDurationMs)
+        }
 
-        try {
-            viewModel.playbackHistoryManager.saveMoviePlaybackState(
-                fileId = fileId,
-                title = movieTitle,
-                positionMs = resumePositionMs.coerceAtLeast(1000L),
-                durationMs = movie?.durationMs?.coerceAtLeast(1000L) ?: 1000L,
-                thumbnailUrl = movieThumb
-            )
-        } catch (_: Throwable) {}
+        if (knownDurationMs > 1000L && resumePositionMs > 1000L && resumePositionMs < (knownDurationMs * 0.90f)) {
+            try {
+                viewModel.playbackHistoryManager.saveMoviePlaybackState(
+                    fileId = fileId,
+                    title = movieTitle,
+                    positionMs = resumePositionMs,
+                    durationMs = knownDurationMs,
+                    thumbnailUrl = movieThumb
+                )
+            } catch (_: Throwable) {}
+        }
 
         viewModel.prepareAndPlayMovie(fileId, resumePositionMs)
         isReadyToPlay = true
@@ -103,7 +121,9 @@ fun NativeVideoPlayerScreen(
             if (playing) {
                 val pos = player.safeCall(0L) { time }
                 val nativeLen = player.safeCall(0L) { length }
-                val dur = if (nativeLen > 0L) nativeLen else (movie?.durationMs ?: 0L)
+                if (pos > 0L) lastValidPositionMs = pos
+                if (nativeLen > 0L) lastValidDurationMs = maxOf(lastValidDurationMs, nativeLen)
+                val dur = if (nativeLen > 0L) nativeLen else lastValidDurationMs.coerceAtLeast(movie?.durationMs ?: 0L)
                 if (pos > 1000L && dur > 0L) {
                     val movieThumb = movie?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: movie?.fallbackThumbnailUrl
                     try {
@@ -114,6 +134,9 @@ fun NativeVideoPlayerScreen(
                             durationMs = dur,
                             thumbnailUrl = movieThumb
                         )
+                        if (pos >= (dur * 0.90f)) {
+                            hasCommittedCompletion = true
+                        }
                     } catch (_: Throwable) {}
                 }
             }
@@ -122,18 +145,38 @@ fun NativeVideoPlayerScreen(
 
     fun persistProgressAndStop() {
         val player = viewModel.playerOrNull
-        val pos = player.safeCall(0L) { time }
-        val nativeLen = player.safeCall(0L) { length }
-        val dur = if (nativeLen > 0L) nativeLen else (movie?.durationMs ?: 0L)
-        if (pos > 1000L && dur > 0L) {
-            val movieThumb = movie?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: movie?.fallbackThumbnailUrl
-            viewModel.viewModelScope.launch {
+        val currentPos = player.safeCall(0L) { time }
+        val currentDur = player.safeCall(0L) { length }
+        val finalPos = currentPos.takeIf { it > 0L } ?: lastValidPositionMs
+        val finalDur = currentDur.takeIf { it > 0L } ?: lastValidDurationMs.coerceAtLeast(movie?.durationMs ?: 0L)
+        if (finalPos > 0L) lastValidPositionMs = finalPos
+        if (finalDur > 0L) lastValidDurationMs = maxOf(lastValidDurationMs, finalDur)
+
+        val movieThumb = movie?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: movie?.fallbackThumbnailUrl
+        if (finalDur > 0L && finalPos >= (finalDur * 0.90f)) {
+            if (!hasCommittedCompletion) {
+                hasCommittedCompletion = true
+                CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+                    try {
+                        viewModel.playbackHistoryManager.markCompleted(
+                            fileId = fileId,
+                            title = movieTitle,
+                            durationMs = finalDur,
+                            isSeries = false,
+                            thumbnailUrl = movieThumb
+                        )
+                        com.clotube.app.data.DriveSyncWorker.enqueue(context.applicationContext)
+                    } catch (_: Throwable) {}
+                }
+            }
+        } else if (finalPos > 1000L && finalDur > 0L) {
+            CoroutineScope(Dispatchers.IO + NonCancellable).launch {
                 try {
                     viewModel.playbackHistoryManager.saveMoviePlaybackState(
                         fileId = fileId,
                         title = movieTitle,
-                        positionMs = pos,
-                        durationMs = dur,
+                        positionMs = finalPos,
+                        durationMs = finalDur,
                         thumbnailUrl = movieThumb
                     )
                 } catch (_: Throwable) {}

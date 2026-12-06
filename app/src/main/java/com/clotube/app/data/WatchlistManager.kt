@@ -135,8 +135,10 @@ object WatchlistManager {
         return norm.ifBlank { id.trim() }
     }
 
+    private val UUID_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
     /**
-     * Returns true when [id] is a temporary external catalog identifier (TMDB/IMDb/Cinemeta)
+     * Returns true when [id] is a temporary external catalog identifier (TMDB/IMDb/Cinemeta/UUID)
      * rather than a canonical Google Drive fileId/folderId.
      */
     fun isTemporaryExternalId(id: String): Boolean {
@@ -146,7 +148,8 @@ object WatchlistManager {
             trimmed.startsWith("imdb_") ||
             trimmed.startsWith("cinemeta_") ||
             trimmed.startsWith("ext_") ||
-            trimmed.matches(Regex("^tt\\d+$"))
+            trimmed.matches(Regex("^tt\\d+$")) ||
+            UUID_REGEX.matches(trimmed)
     }
 
     /**
@@ -643,6 +646,183 @@ object WatchlistManager {
             items = memoryCache.values.toList()
         )
         return payload.toJsonString() to payload.computeItemsHash()
+    }
+
+    /**
+     * Automatically promotes a completed movie to [WatchlistStatus.WATCHED] unless the user
+     * explicitly removed it or marked it [WatchlistStatus.REWATCH] at or after [completionTimestampMs].
+     * Also upgrades temporary external/UUID IDs to canonical Google Drive [driveId]s.
+     *
+     * @return true if the watchlist cache was created or updated, false otherwise.
+     */
+    @Synchronized
+    fun autoMarkMovieWatched(
+        context: Context,
+        driveId: String,
+        title: String,
+        posterUrl: String = "",
+        backdropUrl: String = "",
+        year: String = "",
+        genre: String = "",
+        completionTimestampMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        ensureLoaded(context)
+
+        val safeDriveId = driveId.trim()
+        val safeTitle = title.trim().ifBlank { safeDriveId }
+        if (safeDriveId.isBlank() && safeTitle.isBlank()) return false
+
+        val normTitle = normalizeTitle(safeTitle)
+        val key = canonicalKey(safeDriveId, safeTitle)
+
+        val matchingEntries = memoryCache.entries.filter { (k, v) ->
+            k == key ||
+                (safeDriveId.isNotBlank() && v.id == safeDriveId) ||
+                (normTitle.isNotBlank() && (v.normalizedTitle == normTitle || canonicalKey(v.id, v.title) == normTitle))
+        }
+
+        val existing = matchingEntries.maxByOrNull { it.value.updatedAt }?.value
+
+        // Timestamp-fenced safety guards: preserve manual user decisions made at or after completion
+        if (existing != null && existing.isDeleted && existing.updatedAt >= completionTimestampMs) {
+            return false
+        }
+        if (existing != null && !existing.isDeleted && existing.status == WatchlistStatus.REWATCH && existing.updatedAt >= completionTimestampMs) {
+            return false
+        }
+        if (existing != null && !existing.isDeleted && existing.status == WatchlistStatus.WATCHED &&
+            (safeDriveId.isBlank() || existing.id == safeDriveId || !isTemporaryExternalId(existing.id))
+        ) {
+            return false
+        }
+
+        for (entry in matchingEntries) {
+            if (entry.key != key) {
+                memoryCache.remove(entry.key)
+            }
+        }
+
+        val effectiveId = pickPreferredId(safeDriveId, existing?.id.orEmpty()).ifBlank { safeDriveId }
+        val effectiveTitle = if (existing != null) pickCleanerTitle(existing.title, safeTitle) else safeTitle
+        val effectiveNormTitle = normalizeTitle(effectiveTitle).ifBlank { key }
+        val effectivePoster = existing?.posterUrl?.takeIf { it.isNotBlank() } ?: posterUrl.trim()
+        val effectiveBackdrop = existing?.backdropUrl?.takeIf { it.isNotBlank() } ?: backdropUrl.trim()
+        val effectiveYear = existing?.year?.takeIf { it.isNotBlank() } ?: year.trim()
+        val effectiveGenre = existing?.genre?.takeIf { it.isNotBlank() } ?: genre.trim()
+        val effectiveAddedAt = matchingEntries
+            .mapNotNull { it.value.addedAt.takeIf { ts -> ts > 0L } }
+            .minOrNull()
+            ?: completionTimestampMs
+        val effectiveUpdatedAt = maxOf(completionTimestampMs, (existing?.updatedAt ?: 0L) + 1L)
+
+        memoryCache[key] = WatchlistEntry(
+            id = effectiveId,
+            normalizedTitle = effectiveNormTitle,
+            title = effectiveTitle,
+            mediaType = WatchlistMediaType.MOVIE,
+            status = WatchlistStatus.WATCHED,
+            posterUrl = effectivePoster,
+            backdropUrl = effectiveBackdrop,
+            year = effectiveYear,
+            genre = effectiveGenre,
+            addedAt = effectiveAddedAt,
+            updatedAt = effectiveUpdatedAt,
+            isDeleted = false
+        )
+
+        persistToDisk(context)
+        notifyRevisionChanged()
+        return true
+    }
+
+    /**
+     * Scans watch history (both active RAM entries and archive) for completed non-series movies
+     * and promotes them to [WatchlistStatus.WATCHED] in WatchlistManager.
+     *
+     * @return true if any watchlist entry was promoted or updated.
+     */
+    fun reconcileCompletedMoviesFromHistory(
+        context: Context,
+        movies: List<com.clotube.app.model.Movie> = emptyList()
+    ): Boolean {
+        ensureLoaded(context)
+        val moviesById = movies.associateBy { it.id }
+
+        val completedMovies = LinkedHashMap<String, Pair<Long, String>>()
+
+        val entries = AndroidWatchHistoryManager.snapshotEntries()
+        for ((keyName, entry) in entries) {
+            if (keyName.endsWith("_timestamp") && !keyName.startsWith("series_resume_") && !keyName.startsWith("global_")) {
+                val fileId = keyName.removeSuffix("_timestamp")
+                if (fileId.isBlank()) continue
+                val ts = (entry.value as? Number)?.toLong() ?: 0L
+                if (ts <= 0L) continue
+
+                val isSeries = (entries["${fileId}_is_series"]?.value as? Boolean) == true ||
+                    !(entries["${fileId}_series_id"]?.value as? String).isNullOrBlank() ||
+                    ((entries["${fileId}_season_num"]?.value as? Number)?.toInt() ?: 0) > 0 ||
+                    ((entries["${fileId}_episode_num"]?.value as? Number)?.toInt() ?: 0) > 0
+                if (isSeries) continue
+
+                val explicitWatched = entries["${fileId}_is_watched"]?.value as? Boolean
+                val pos = (entries["${fileId}_pos"]?.value as? Number)?.toLong() ?: 0L
+                val dur = (entries["${fileId}_dur"]?.value as? Number)?.toLong() ?: 0L
+                val frac = (entries["${fileId}_fraction"]?.value as? Number)?.toFloat()
+                    ?: if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+                val isWatched = explicitWatched ?: (frac >= 0.90f)
+                if (!isWatched) continue
+
+                val rawTitle = (entries["${fileId}_title"]?.value as? String).orEmpty()
+                val existing = completedMovies[fileId]
+                if (existing == null || ts >= existing.first) {
+                    completedMovies[fileId] = ts to rawTitle.ifBlank { existing?.second.orEmpty() }
+                }
+            }
+        }
+
+        val archivedItems = AndroidWatchHistoryManager.snapshotArchivedItems()
+        for (entity in archivedItems.values) {
+            if (entity.id.isBlank() || entity.isSeries || entity.timestamp <= 0L) continue
+            val isWatched = entity.isWatched || entity.progressFraction >= 0.90f
+            if (!isWatched) continue
+
+            val existing = completedMovies[entity.id]
+            if (existing == null || entity.timestamp >= existing.first) {
+                completedMovies[entity.id] = entity.timestamp to entity.title.ifBlank { existing?.second.orEmpty() }
+            }
+        }
+
+        var anyPromoted = false
+        for ((fileId, tsAndTitle) in completedMovies) {
+            val (ts, rawTitle) = tsAndTitle
+            val matchedMovie = moviesById[fileId]
+            val resolvedTitle = matchedMovie?.title?.takeIf { it.isNotBlank() } ?: rawTitle.trim()
+            if (resolvedTitle.isBlank()) continue
+
+            val resolvedPoster = matchedMovie?.thumbnailUrl?.takeIf {
+                it.isNotBlank() && !com.clotube.app.data.metadata.OnlineMetadataResolver.isDriveVideoFrameUrl(it)
+            }.orEmpty()
+            val resolvedYear = matchedMovie?.let {
+                com.clotube.app.data.metadata.GlobalCatalogSearchEngine.extractYear(it.title)
+                    .ifBlank { com.clotube.app.data.metadata.GlobalCatalogSearchEngine.extractYear(it.fileName) }
+            }.orEmpty()
+            val resolvedGenre = matchedMovie?.genre.orEmpty()
+
+            if (autoMarkMovieWatched(
+                    context = context,
+                    driveId = fileId,
+                    title = resolvedTitle,
+                    posterUrl = resolvedPoster,
+                    year = resolvedYear,
+                    genre = resolvedGenre,
+                    completionTimestampMs = ts
+                )
+            ) {
+                anyPromoted = true
+            }
+        }
+
+        return anyPromoted
     }
 
     /**

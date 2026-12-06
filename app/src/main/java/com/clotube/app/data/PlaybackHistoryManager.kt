@@ -278,8 +278,8 @@ class PlaybackHistoryManager(
                     ?: (entries["${fileId}_thumb"]?.value as? String)?.takeIf { it.isNotBlank() }
                     ?: ""
 
-                if (dur > 0L && (frac >= 0.01f || pos > 3000L || frac >= 0.95f)) {
-                    val isFinished = frac >= 0.95f || pos >= (dur * 0.95f)
+                if (dur > 0L && (frac >= 0.01f || pos > 3000L || frac >= 0.90f)) {
+                    val isFinished = frac >= 0.90f || pos >= (dur * 0.90f)
                     val finalPos = if (isFinished) dur else pos
                     resultMap[fileId] = WatchHistoryItem(
                         fileId = fileId,
@@ -331,7 +331,7 @@ class PlaybackHistoryManager(
                         ?: if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
                     val isWatched = explicitWatched ?: (AndroidWatchHistoryManager.isEpisodeWatched(epId) || fraction >= 0.90f)
 
-                    if (!isWatched && !AndroidWatchHistoryManager.isEpisodeWatched(epId) && fraction < 0.95f && pos > 3000L && ts > 0L) {
+                    if (!isWatched && !AndroidWatchHistoryManager.isEpisodeWatched(epId) && fraction < 0.90f && pos > 3000L && ts > 0L) {
                         val sNum = (entries["${p}_season_num"]?.value as? Number)?.toInt()
                             ?: (entries["${epId}_season_num"]?.value as? Number)?.toInt() ?: 1
                         val eNum = (entries["${p}_episode_num"]?.value as? Number)?.toInt()
@@ -390,7 +390,7 @@ class PlaybackHistoryManager(
                     val thumb = (entries["${fileId}_thumbnail_url"]?.value as? String)?.takeIf { it.isNotBlank() }
                         ?: (entries["${fileId}_thumb"]?.value as? String)?.takeIf { it.isNotBlank() }
 
-                    if (!isWatched && !AndroidWatchHistoryManager.isEpisodeWatched(fileId) && pos > 3000L && fraction < 0.95f && ts > 0L) {
+                    if (!isWatched && !AndroidWatchHistoryManager.isEpisodeWatched(fileId) && pos > 3000L && fraction < 0.90f && ts > 0L) {
                         candidates.add(
                             WatchProgress(
                                 fileId = fileId,
@@ -999,7 +999,7 @@ class PlaybackHistoryManager(
         if (fileId.isBlank() || durationMs <= 0L) return@withContext
 
         val now = System.currentTimeMillis()
-        val isFinished = forceCompleted || (positionMs >= (durationMs * 0.95f))
+        val isFinished = forceCompleted || (positionMs >= (durationMs * 0.90f))
         val finalPos = if (isFinished) durationMs else positionMs
         val finalFraction = if (isFinished) 1.0f else (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
         val wasAlreadyWatched = AndroidWatchHistoryManager.isEpisodeWatched(fileId)
@@ -1080,6 +1080,19 @@ class PlaybackHistoryManager(
         }
 
         syncSnapshotFromRam(now)
+
+        if (!isSeries && isFinished) {
+            val watchlistUpdated = WatchlistManager.autoMarkMovieWatched(
+                context = appContext,
+                driveId = fileId,
+                title = title,
+                posterUrl = thumb.orEmpty(),
+                completionTimestampMs = now
+            )
+            if (watchlistUpdated) {
+                DriveWatchlistSync.getInstance(appContext).pushNow()
+            }
+        }
 
         val shouldUpdateArchive = overflowed || AndroidWatchHistoryManager.consumePendingArchiveSync()
         if (immediateCloudSync || isFinished || shouldUpdateArchive) {
@@ -1327,6 +1340,18 @@ class PlaybackHistoryManager(
         }
 
         syncSnapshotFromRam(now)
+        if (!isSeries) {
+            val watchlistUpdated = WatchlistManager.autoMarkMovieWatched(
+                context = appContext,
+                driveId = fileId,
+                title = effectiveTitle,
+                posterUrl = effectiveThumb.orEmpty(),
+                completionTimestampMs = now
+            )
+            if (watchlistUpdated) {
+                DriveWatchlistSync.getInstance(appContext).pushNow()
+            }
+        }
         watchHistorySync.executeDirectUpload(
             priority = SyncPriority.CRITICAL_WATCH_STATE,
             updateArchive = overflowed || AndroidWatchHistoryManager.consumePendingArchiveSync()
