@@ -51,7 +51,11 @@ import androidx.lifecycle.lifecycleScope
 import com.clotube.app.data.DriveWatchHistorySync
 import com.clotube.app.navigation.ClotubeNavHost
 import com.clotube.app.network.ClotubeNetworkMonitor
+import com.clotube.app.ui.components.AppUpdateDialog
+import com.clotube.app.ui.components.ReleaseNotesDialog
 import com.clotube.app.ui.theme.ClotubeTheme
+import com.clotube.app.update.AppUpdateManager
+import com.clotube.app.update.AppUpdateState
 import com.clotube.app.viewmodel.VideoViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -126,7 +130,37 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     } else {
+                        var showAutoReleaseNotes by remember { mutableStateOf(false) }
+                        var showAutoUpdateDialog by remember { mutableStateOf(false) }
+
+                        LaunchedEffect(Unit) {
+                            delay(1800L)
+                            val triggerNotes = AppUpdateManager.consumePostUpdateReleaseNotesTrigger(applicationContext)
+                            if (triggerNotes) {
+                                showAutoReleaseNotes = true
+                            }
+                            val found = AppUpdateManager.checkForUpdatesOnStartup(applicationContext)
+                            if (found != null && !triggerNotes) {
+                                showAutoUpdateDialog = true
+                            }
+                        }
+
                         ClotubeNavHost(videoViewModel = videoViewModel)
+
+                        ReleaseNotesDialog(
+                            isOpen = showAutoReleaseNotes,
+                            onDismissRequest = {
+                                showAutoReleaseNotes = false
+                                if (AppUpdateManager.updateState.value is AppUpdateState.UpdateAvailable) {
+                                    showAutoUpdateDialog = true
+                                }
+                            }
+                        )
+
+                        AppUpdateDialog(
+                            isOpen = showAutoUpdateDialog,
+                            onDismissRequest = { showAutoUpdateDialog = false }
+                        )
                     }
                 }
             }
@@ -136,16 +170,17 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         ClotubeNetworkMonitor.onAppForegrounded(applicationContext)
-        videoViewModel.vlcPlayerManager.onAppResume()
     }
 
     override fun onResume() {
         super.onResume()
         ClotubeNetworkMonitor.onAppForegrounded(applicationContext)
-        videoViewModel.vlcPlayerManager.onAppResume()
-        // Pull latest watch history and watchlist whenever the app comes to foreground with cooldown deduplication
+        // Pull latest watch history, watchlist, and sequences whenever the app comes to foreground with cooldown deduplication
         videoViewModel.syncFromCloud(force = false)
         com.clotube.app.data.DriveWatchlistSync.getInstance(applicationContext).triggerForegroundPull(force = false)
+        if (videoViewModel.uiState.value.isSignedIn && ClotubeNetworkMonitor.isOnline.value) {
+            com.clotube.app.data.DriveSequenceSync.getInstance(applicationContext).triggerForegroundPull(force = false)
+        }
     }
 
     override fun onPause() {
@@ -156,7 +191,6 @@ class MainActivity : ComponentActivity() {
             false
         }
         if (!inPip) {
-            videoViewModel.vlcPlayerManager.onAppPause()
             videoViewModel.pauseActivePlayer()
             try {
                 videoViewModel.playbackHistoryManager.backupImmediately()
@@ -175,7 +209,6 @@ class MainActivity : ComponentActivity() {
         }
         if (!inPip) {
             // 1. Enforce global pause
-            videoViewModel.vlcPlayerManager.onAppPause()
             videoViewModel.pauseActivePlayer()
 
             // 2. When user presses Home or enters Recents, start immediate sync for history and watchlist
@@ -291,14 +324,14 @@ fun ClotubeBootScreen(
     val letterAlphas = remember { List(letters.size) { Animatable(0f) } }
 
     LaunchedEffect(Unit) {
-        // 1. Start authoritative Drive watch history & catalog hydration immediately
-        val bootHydrationJob = async {
-            withTimeoutOrNull(10_500L) {
-                viewModel.prepareInitialState()
+        // 1. Fast local-only Frame-1 hydration (ProfileManager, MetadataDiskCache, CatalogCacheManager, Layer 1 & 2 CW snapshots)
+        val localHydrationJob = async {
+            withTimeoutOrNull(150L) {
+                viewModel.hydrateLocalBootState()
             }
         }
 
-        // 2. Play brand animation smoothly
+        // 2. Play brand animation smoothly (~1.1s total)
         launch {
             iconAlpha.animateTo(
                 targetValue = 1f,
@@ -328,9 +361,11 @@ fun ClotubeBootScreen(
         // Minimum visual hold so the wordmark is clearly legible
         delay(600)
 
-        // 3. Hold boot screen until Drive history & Continue Watching item are 100% resolved
-        bootHydrationJob.await()
-
+        // 3. Await fast local hydration (<150ms), transition immediately, and run Drive sync in background
+        localHydrationJob.await()
+        launch(Dispatchers.IO) {
+            viewModel.prepareInitialState()
+        }
         onBootComplete()
     }
 

@@ -29,6 +29,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.clotube.app.ui.components.OfflineStatusBanner
 import com.clotube.app.ui.screens.ConnectDriveScreen
+import com.clotube.app.ui.screens.DiscoverExpandedSubPageScreen
 import com.clotube.app.ui.screens.HomeScreen
 import com.clotube.app.ui.screens.MediaLibraryScreen
 import com.clotube.app.ui.screens.NativeVideoPlayerScreen
@@ -38,7 +39,11 @@ import com.clotube.app.ui.screens.SeriesDetailScreen
 import com.clotube.app.ui.screens.SettingsScreen
 import com.clotube.app.ui.screens.WatchlistScreen
 import com.clotube.app.data.WatchHistoryItem
+import com.clotube.app.data.metadata.GlobalSearchResult
+import com.clotube.app.model.WatchlistMediaType
+import com.clotube.app.ui.screens.TitleDetailScreen
 import com.clotube.app.ui.theme.AppleTvMotion
+import com.clotube.app.viewmodel.NavigationTab
 import com.clotube.app.viewmodel.VideoViewModel
 import com.clotube.app.model.toMovie
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -87,6 +92,41 @@ object NavRoutes {
     const val PLAYER = "player/{fileId}/{title}?seriesId={seriesId}"
     const val SERIES_DETAIL = "series/{seriesId}?episodeId={episodeId}&positionMs={positionMs}&autoPlayEpisodeId={autoPlayEpisodeId}"
     const val SETTINGS = "settings"
+    const val DISCOVER_EXPANDED = "discover_expanded/{feedKey}/{title}?genreId={genreId}"
+    const val TITLE_DETAIL =
+        "title_detail?title={title}&mediaType={mediaType}&imdbId={imdbId}&tmdbId={tmdbId}&year={year}&posterUrl={posterUrl}&backdropUrl={backdropUrl}&overview={overview}&driveMovieId={driveMovieId}&driveSeriesId={driveSeriesId}"
+
+    fun titleDetailRoute(
+        title: String,
+        mediaType: WatchlistMediaType = WatchlistMediaType.MOVIE,
+        imdbId: String = "",
+        tmdbId: Int? = null,
+        year: String = "",
+        posterUrl: String = "",
+        backdropUrl: String = "",
+        overview: String = "",
+        driveMovieId: String = "",
+        driveSeriesId: String = ""
+    ): String {
+        val encTitle = Uri.encode(title.trim().ifBlank { "Title" })
+        val encType = Uri.encode(mediaType.name)
+        val encImdb = Uri.encode(imdbId.trim())
+        val encTmdb = Uri.encode(tmdbId?.toString().orEmpty())
+        val encYear = Uri.encode(year.trim())
+        val encPoster = Uri.encode(posterUrl.trim())
+        val encBackdrop = Uri.encode(backdropUrl.trim())
+        val encOverview = Uri.encode(overview.trim().take(1200))
+        val encDriveMovie = Uri.encode(driveMovieId.trim())
+        val encDriveSeries = Uri.encode(driveSeriesId.trim())
+        return "title_detail?title=$encTitle&mediaType=$encType&imdbId=$encImdb&tmdbId=$encTmdb&year=$encYear&posterUrl=$encPoster&backdropUrl=$encBackdrop&overview=$encOverview&driveMovieId=$encDriveMovie&driveSeriesId=$encDriveSeries"
+    }
+
+    fun discoverExpandedRoute(feedKey: String, title: String, genreId: Int? = null): String {
+        val safeFeedKey = Uri.encode(feedKey.trim())
+        val encodedTitle = Uri.encode(title.trim().ifBlank { "Discover" })
+        val genreParam = genreId?.toString().orEmpty()
+        return "discover_expanded/$safeFeedKey/$encodedTitle?genreId=$genreParam"
+    }
 
     fun playerRoute(fileId: String, title: String, seriesId: String? = null): String {
         val safeFileId = Uri.encode((fileId ?: "").trim())
@@ -124,6 +164,8 @@ sealed class Screen(val route: String) {
     object SeriesDetail : Screen(NavRoutes.SERIES_DETAIL)
     object Player : Screen(NavRoutes.PLAYER)
     object Settings : Screen(NavRoutes.SETTINGS)
+    object DiscoverExpanded : Screen(NavRoutes.DISCOVER_EXPANDED)
+    object TitleDetail : Screen(NavRoutes.TITLE_DETAIL)
 }
 
 @Composable
@@ -200,7 +242,37 @@ fun ClotubeNavHost(
                 exitTransition = { MaterialSharedZAxisMotion.exitTransition },
                 popEnterTransition = { MaterialSharedZAxisMotion.popEnterTransition },
                 popExitTransition = { MaterialSharedZAxisMotion.popExitTransition }
-            ) {
+            ) { homeBackStackEntry ->
+                val highlightedWatchlistEntryId by homeBackStackEntry.savedStateHandle
+                    .getStateFlow<String?>("highlighted_watchlist_entry_id", null)
+                    .collectAsState()
+
+                val openTitleDetail: (
+                    title: String,
+                    mediaType: WatchlistMediaType,
+                    imdbId: String,
+                    tmdbId: Int?,
+                    year: String,
+                    posterUrl: String,
+                    backdropUrl: String,
+                    driveMovieId: String,
+                    driveSeriesId: String
+                ) -> Unit = { title, mediaType, imdbId, tmdbId, year, posterUrl, backdropUrl, driveMovieId, driveSeriesId ->
+                    navController.navigate(
+                        NavRoutes.titleDetailRoute(
+                            title = title,
+                            mediaType = mediaType,
+                            imdbId = imdbId,
+                            tmdbId = tmdbId,
+                            year = year,
+                            posterUrl = posterUrl,
+                            backdropUrl = backdropUrl,
+                            driveMovieId = driveMovieId,
+                            driveSeriesId = driveSeriesId
+                        )
+                    )
+                }
+
                 HomeScreen(
                     viewModel = videoViewModel,
                     onVideoSelected = { video ->
@@ -253,6 +325,47 @@ fun ClotubeNavHost(
                             android.util.Log.i("ClotubePlayer", "--> NavHost navigating to Movie Player: fileId=$fileId, title=$title")
                             navController.navigate(NavRoutes.playerRoute(fileId, title))
                         }
+                    },
+                    onNavigateToDiscoverExpanded = { feedKey, title, genreId ->
+                        navController.navigate(NavRoutes.discoverExpandedRoute(feedKey, title, genreId))
+                    },
+                    onOpenSearch = {
+                        navController.navigate(NavRoutes.SEARCH)
+                    },
+                    onOpenDiscoverTitleDetail = { result: GlobalSearchResult ->
+                        val resolvedImdb = when {
+                            result.id.startsWith("imdb_") -> result.id.removePrefix("imdb_")
+                            result.id.startsWith("tt") -> result.id
+                            else -> ""
+                        }
+                        val resolvedTmdb = when {
+                            result.id.startsWith("tmdb_movie_") -> result.id.removePrefix("tmdb_movie_").toIntOrNull()
+                            result.id.startsWith("tmdb_tv_") -> result.id.removePrefix("tmdb_tv_").toIntOrNull()
+                            else -> null
+                        }
+                        val dMovieId = result.driveMovie?.id
+                            ?: if (result.isInDrive && result.mediaType == WatchlistMediaType.MOVIE) result.id else ""
+                        val dSeriesId = result.driveSeries?.id
+                            ?: if (result.isInDrive && result.mediaType == WatchlistMediaType.SERIES) result.id else ""
+                        navController.navigate(
+                            NavRoutes.titleDetailRoute(
+                                title = result.title,
+                                mediaType = result.mediaType,
+                                imdbId = resolvedImdb,
+                                tmdbId = resolvedTmdb,
+                                year = result.year,
+                                posterUrl = result.posterUrl,
+                                backdropUrl = result.backdropUrl,
+                                overview = result.overview,
+                                driveMovieId = dMovieId,
+                                driveSeriesId = dSeriesId
+                            )
+                        )
+                    },
+                    onOpenTitleDetail = openTitleDetail,
+                    highlightedWatchlistEntryId = highlightedWatchlistEntryId,
+                    onWatchlistHighlightConsumed = {
+                        homeBackStackEntry.savedStateHandle["highlighted_watchlist_entry_id"] = null
                     }
                 )
             }
@@ -276,12 +389,29 @@ fun ClotubeNavHost(
                     viewModel = videoViewModel,
                     moviesList = effectiveMovies,
                     seriesList = effectiveSeries,
+                    onBack = { navController.popBackStack() },
                     onMovieSelected = { movie ->
                         val title = movie.title.ifBlank { "Movie" }
                         navController.navigate(NavRoutes.playerRoute(movie.id, title))
                     },
                     onSeriesSelected = { series ->
                         navController.navigate(NavRoutes.seriesDetailRoute(series.id, autoPlayEpisodeId = null))
+                    },
+                    onOpenTitleDetailWithOverview = { title, mediaType, imdbId, tmdbId, year, posterUrl, backdropUrl, driveMovieId, driveSeriesId, overview ->
+                        navController.navigate(
+                            NavRoutes.titleDetailRoute(
+                                title = title,
+                                mediaType = mediaType,
+                                imdbId = imdbId,
+                                tmdbId = tmdbId,
+                                year = year,
+                                posterUrl = posterUrl,
+                                backdropUrl = backdropUrl,
+                                overview = overview,
+                                driveMovieId = driveMovieId,
+                                driveSeriesId = driveSeriesId
+                            )
+                        )
                     }
                 )
             }
@@ -309,6 +439,21 @@ fun ClotubeNavHost(
                     },
                     onSeriesSelected = { entry ->
                         navController.navigate(NavRoutes.seriesDetailRoute(entry.id, autoPlayEpisodeId = null))
+                    },
+                    onOpenTitleDetail = { title, mediaType, imdbId, tmdbId, year, posterUrl, backdropUrl, driveMovieId, driveSeriesId ->
+                        navController.navigate(
+                            NavRoutes.titleDetailRoute(
+                                title = title,
+                                mediaType = mediaType,
+                                imdbId = imdbId,
+                                tmdbId = tmdbId,
+                                year = year,
+                                posterUrl = posterUrl,
+                                backdropUrl = backdropUrl,
+                                driveMovieId = driveMovieId,
+                                driveSeriesId = driveSeriesId
+                            )
+                        )
                     }
                 )
             }
@@ -436,7 +581,6 @@ fun ClotubeNavHost(
                         }
                         navController.navigate(NavRoutes.playerRoute(fileId, title, sId))
                     },
-                    onRegisterActivePlayer = { videoViewModel.registerActivePlayer(it) },
                     viewModel = videoViewModel
                 )
             }
@@ -487,7 +631,6 @@ fun ClotubeNavHost(
                         }
                         navController.navigate(NavRoutes.playerRoute(fileId, title, sId))
                     },
-                    onRegisterActivePlayer = { videoViewModel.registerActivePlayer(it) },
                     viewModel = videoViewModel
                 )
             }
@@ -532,6 +675,169 @@ fun ClotubeNavHost(
                     viewModel = videoViewModel,
                     onNavigateBack = {
                         navController.popBackStack()
+                    }
+                )
+            }
+
+            // DISCOVER EXPANDED PAGINATED SUB-PAGE
+            composable(
+                route = NavRoutes.DISCOVER_EXPANDED,
+                arguments = listOf(
+                    navArgument("feedKey") { type = NavType.StringType },
+                    navArgument("title") { type = NavType.StringType },
+                    navArgument("genreId") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    }
+                ),
+                enterTransition = { MaterialSharedZAxisMotion.enterTransition },
+                exitTransition = { MaterialSharedZAxisMotion.exitTransition },
+                popEnterTransition = { MaterialSharedZAxisMotion.popEnterTransition },
+                popExitTransition = { MaterialSharedZAxisMotion.popExitTransition }
+            ) { backStackEntry ->
+                val feedKey = Uri.decode(backStackEntry.arguments?.getString("feedKey") ?: "popular_movies")
+                val title = Uri.decode(backStackEntry.arguments?.getString("title") ?: "Discover")
+                val genreId = backStackEntry.arguments?.getString("genreId")?.toIntOrNull()
+
+                DiscoverExpandedSubPageScreen(
+                    feedKey = feedKey,
+                    title = title,
+                    genreId = genreId,
+                    viewModel = videoViewModel,
+                    onNavigateBack = {
+                        navController.popBackStack()
+                    },
+                    onPlayMovie = { fileId ->
+                        if (fileId.isNotBlank()) {
+                            val movie = videoViewModel.getMovieById(fileId)
+                            val movieTitle = movie?.title?.ifBlank { null } ?: movie?.displayTitle?.ifBlank { null } ?: "Movie"
+                            navController.navigate(NavRoutes.playerRoute(fileId, movieTitle))
+                        }
+                    },
+                    onNavigateToSeriesDetail = { seriesId ->
+                        if (seriesId.isNotBlank()) {
+                            navController.navigate(NavRoutes.seriesDetailRoute(seriesId, autoPlayEpisodeId = null))
+                        }
+                    },
+                    onOpenTitleDetail = { result: GlobalSearchResult ->
+                        val resolvedImdb = when {
+                            result.id.startsWith("imdb_") -> result.id.removePrefix("imdb_")
+                            result.id.startsWith("tt") -> result.id
+                            else -> ""
+                        }
+                        val resolvedTmdb = when {
+                            result.id.startsWith("tmdb_movie_") -> result.id.removePrefix("tmdb_movie_").toIntOrNull()
+                            result.id.startsWith("tmdb_tv_") -> result.id.removePrefix("tmdb_tv_").toIntOrNull()
+                            else -> null
+                        }
+                        val dMovieId = result.driveMovie?.id
+                            ?: if (result.isInDrive && result.mediaType == WatchlistMediaType.MOVIE) result.id else ""
+                        val dSeriesId = result.driveSeries?.id
+                            ?: if (result.isInDrive && result.mediaType == WatchlistMediaType.SERIES) result.id else ""
+                        navController.navigate(
+                            NavRoutes.titleDetailRoute(
+                                title = result.title,
+                                mediaType = result.mediaType,
+                                imdbId = resolvedImdb,
+                                tmdbId = resolvedTmdb,
+                                year = result.year,
+                                posterUrl = result.posterUrl,
+                                backdropUrl = result.backdropUrl,
+                                overview = result.overview,
+                                driveMovieId = dMovieId,
+                                driveSeriesId = dSeriesId
+                            )
+                        )
+                    }
+                )
+            }
+
+            // IMDB-STYLE TITLE DETAIL SCREEN (Supports recursive "More Like This" stack)
+            composable(
+                route = NavRoutes.TITLE_DETAIL,
+                arguments = listOf(
+                    navArgument("title") { type = NavType.StringType; defaultValue = "" },
+                    navArgument("mediaType") { type = NavType.StringType; defaultValue = WatchlistMediaType.MOVIE.name },
+                    navArgument("imdbId") { type = NavType.StringType; nullable = true; defaultValue = "" },
+                    navArgument("tmdbId") { type = NavType.StringType; nullable = true; defaultValue = "" },
+                    navArgument("year") { type = NavType.StringType; nullable = true; defaultValue = "" },
+                    navArgument("posterUrl") { type = NavType.StringType; nullable = true; defaultValue = "" },
+                    navArgument("backdropUrl") { type = NavType.StringType; nullable = true; defaultValue = "" },
+                    navArgument("overview") { type = NavType.StringType; nullable = true; defaultValue = "" },
+                    navArgument("driveMovieId") { type = NavType.StringType; nullable = true; defaultValue = "" },
+                    navArgument("driveSeriesId") { type = NavType.StringType; nullable = true; defaultValue = "" }
+                ),
+                enterTransition = { MaterialSharedZAxisMotion.enterTransition },
+                exitTransition = { MaterialSharedZAxisMotion.exitTransition },
+                popEnterTransition = { MaterialSharedZAxisMotion.popEnterTransition },
+                popExitTransition = { MaterialSharedZAxisMotion.popExitTransition }
+            ) { backStackEntry ->
+                fun safeArg(key: String): String {
+                    val v = backStackEntry.arguments?.getString(key).orEmpty()
+                    return if (v.contains("%3A", ignoreCase = true) || v.contains("%2F", ignoreCase = true) || v.contains("%20", ignoreCase = true)) {
+                        Uri.decode(v)
+                    } else v
+                }
+
+                val titleArg = safeArg("title")
+                val mediaTypeArg = if (safeArg("mediaType") == WatchlistMediaType.SERIES.name) {
+                    WatchlistMediaType.SERIES
+                } else {
+                    WatchlistMediaType.MOVIE
+                }
+                val imdbArg = safeArg("imdbId")
+                val tmdbArg = safeArg("tmdbId").toIntOrNull()
+                val yearArg = safeArg("year")
+                val posterArg = safeArg("posterUrl")
+                val backdropArg = safeArg("backdropUrl")
+                val overviewArg = safeArg("overview")
+                val driveMovieArg = safeArg("driveMovieId")
+                val driveSeriesArg = safeArg("driveSeriesId")
+
+                TitleDetailScreen(
+                    title = titleArg,
+                    mediaType = mediaTypeArg,
+                    imdbId = imdbArg,
+                    tmdbId = tmdbArg,
+                    year = yearArg,
+                    fallbackPosterUrl = posterArg,
+                    fallbackBackdropUrl = backdropArg,
+                    fallbackOverview = overviewArg,
+                    driveMovieId = driveMovieArg,
+                    driveSeriesId = driveSeriesArg,
+                    viewModel = videoViewModel,
+                    onBack = { navController.popBackStack() },
+                    onPlayDriveMovie = { movieId ->
+                        val movie = videoViewModel.getMovieById(movieId)
+                        val playTitle = movie?.displayTitle?.ifBlank { null }
+                            ?: movie?.title?.ifBlank { null }
+                            ?: titleArg.ifBlank { "Movie" }
+                        navController.navigate(NavRoutes.playerRoute(movieId, playTitle))
+                    },
+                    onOpenDriveSeries = { seriesId ->
+                        navController.navigate(NavRoutes.seriesDetailRoute(seriesId, autoPlayEpisodeId = null))
+                    },
+                    onOpenTitleDetail = { nextTitle, nextType, nextImdb, nextTmdb, nextYear, nextPoster, nextBackdrop ->
+                        navController.navigate(
+                            NavRoutes.titleDetailRoute(
+                                title = nextTitle,
+                                mediaType = nextType,
+                                imdbId = nextImdb,
+                                tmdbId = nextTmdb,
+                                year = nextYear,
+                                posterUrl = nextPoster,
+                                backdropUrl = nextBackdrop
+                            )
+                        )
+                    },
+                    onJumpToWatchlistEntry = { entryId ->
+                        runCatching {
+                            navController.getBackStackEntry(NavRoutes.HOME)
+                                .savedStateHandle["highlighted_watchlist_entry_id"] = entryId
+                        }
+                        videoViewModel.selectTab(NavigationTab.WATCHLIST)
+                        navController.popBackStack(NavRoutes.HOME, inclusive = false)
                     }
                 )
             }

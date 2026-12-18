@@ -188,9 +188,16 @@ object ProfileManager {
             // Ensure profile directory exists
             getProfileDir(context, cleanEmail)
 
+            val previousEmail = _activeProfileEmail.value
             _savedProfiles.value = currentList.sortedByDescending { it.lastActiveAt }
             _activeProfileEmail.value = cleanEmail
             persistRegistryLocked(context)
+
+            if (!previousEmail.equals(cleanEmail, ignoreCase = true)) {
+                AndroidWatchHistoryManager.reloadProfileArchive(context)
+                MetadataDiskCache.reloadForActiveProfile(context)
+                SequenceManager.reloadForActiveProfile(context)
+            }
 
             Log.i(TAG, "Active profile set to: $cleanEmail")
             profile
@@ -220,6 +227,10 @@ object ProfileManager {
             _savedProfiles.value = currentList.sortedByDescending { it.lastActiveAt }
             _activeProfileEmail.value = cleanEmail
             persistRegistryLocked(context)
+
+            AndroidWatchHistoryManager.reloadProfileArchive(context)
+            MetadataDiskCache.reloadForActiveProfile(context)
+            SequenceManager.reloadForActiveProfile(context)
 
             Log.i(TAG, "Switched active profile to: $cleanEmail")
             updated

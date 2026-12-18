@@ -9,6 +9,7 @@ import coil.request.CachePolicy
 import com.clotube.app.data.DriveWatchHistorySync
 import com.clotube.app.data.MetadataDiskCache
 import com.clotube.app.data.TokenRepository
+import com.clotube.app.diagnostics.ClotubeDiagnosticsLogger
 import com.clotube.app.network.ClotubeNetworkMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,11 @@ class ClotubeApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        ClotubeDiagnosticsLogger.installCrashHandler(this)
+        ClotubeDiagnosticsLogger.i(
+            "ClotubeApp",
+            "App boot: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+        )
         DriveWatchHistorySync.init(this)
         ClotubeNetworkMonitor.startMonitoring(this)
     }

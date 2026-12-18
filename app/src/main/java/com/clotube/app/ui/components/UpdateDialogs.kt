@@ -19,11 +19,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.clotube.app.BuildConfig
 import com.clotube.app.ui.theme.AccentBlue
 import com.clotube.app.ui.theme.CanvasDeep
@@ -62,19 +64,30 @@ fun AppUpdateDialog(
             }
         },
         properties = DialogProperties(
+            usePlatformDefaultWidth = false,
             dismissOnBackPress = updateState !is AppUpdateState.Downloading,
             dismissOnClickOutside = updateState !is AppUpdateState.Downloading
         )
     ) {
-        Surface(
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.setWindowAnimations(0)
+        }
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 420.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = SurfaceDefault,
-            border = BorderStroke(1.dp, SurfaceBorder),
-            shadowElevation = 20.dp
+                .padding(horizontal = 20.dp),
+            contentAlignment = Alignment.Center
         ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 420.dp),
+                shape = RoundedCornerShape(24.dp),
+                color = SurfaceDefault,
+                border = BorderStroke(1.dp, SurfaceBorder),
+                shadowElevation = 20.dp
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -163,12 +176,22 @@ fun AppUpdateDialog(
                     is AppUpdateState.UpdateAvailable -> {
                         UpdateAvailableContent(
                             info = state.info,
+                            partialBytes = remember(state.info.tagName) {
+                                AppUpdateManager.getPartialDownloadBytes(context, state.info)
+                            },
                             onUpdateClick = {
                                 coroutineScope.launch {
                                     AppUpdateManager.downloadUpdate(context, state.info)
                                 }
                             },
-                            onDismissClick = onDismissRequest
+                            onSkipVersionClick = {
+                                AppUpdateManager.skipVersion(context, state.info.tagName)
+                                onDismissRequest()
+                            },
+                            onRemindLaterClick = {
+                                AppUpdateManager.remindLater(context)
+                                onDismissRequest()
+                            }
                         )
                     }
 
@@ -222,6 +245,13 @@ fun AppUpdateDialog(
                     }
 
                     is AppUpdateState.Error -> {
+                        val lastAttemptInfo = remember(state.message) {
+                            AppUpdateManager.getLastAttemptedUpdateInfo()
+                        }
+                        val isDownloadFailure = state.message.contains("Download", ignoreCase = true) ||
+                            state.message.contains("range", ignoreCase = true) ||
+                            state.message.contains("APK", ignoreCase = true) ||
+                            state.message.contains("downloading", ignoreCase = true)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -229,7 +259,7 @@ fun AppUpdateDialog(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = "Update Check Failed",
+                                text = if (isDownloadFailure) "Download Interrupted" else "Update Check Failed",
                                 color = Color(0xFFEF4444),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -246,13 +276,17 @@ fun AppUpdateDialog(
                                 horizontalArrangement = Arrangement.End
                             ) {
                                 TextButton(onClick = onDismissRequest) {
-                                    Text("Dismiss", color = TextSecondary)
+                                    Text("Close", color = TextSecondary)
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Button(
                                     onClick = {
                                         coroutineScope.launch {
-                                            AppUpdateManager.checkForUpdates(context, force = true)
+                                            if (isDownloadFailure && lastAttemptInfo != null) {
+                                                AppUpdateManager.downloadUpdate(context, lastAttemptInfo)
+                                            } else {
+                                                AppUpdateManager.checkForUpdates(context, force = true)
+                                            }
                                         }
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
@@ -271,6 +305,7 @@ fun AppUpdateDialog(
                     }
                 }
             }
+            }
         }
     }
 }
@@ -278,9 +313,12 @@ fun AppUpdateDialog(
 @Composable
 private fun UpdateAvailableContent(
     info: AppUpdateInfo,
+    partialBytes: Long,
     onUpdateClick: () -> Unit,
-    onDismissClick: () -> Unit
+    onSkipVersionClick: () -> Unit,
+    onRemindLaterClick: () -> Unit
 ) {
+    val hasPartial = partialBytes > 0L
     Column(modifier = Modifier.fillMaxWidth()) {
         // Version badges
         Row(
@@ -351,44 +389,65 @@ private fun UpdateAvailableContent(
                     letterSpacing = 0.8.sp
                 )
                 Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = info.releaseNotes,
-                    color = TextPrimary,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp
-                )
+                FormattedReleaseNotesBody(notes = info.releaseNotes)
             }
         }
 
-        Spacer(modifier = Modifier.height(18.dp))
+        if (hasPartial) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "Paused at ${formatApkSize(partialBytes)} — ready to resume",
+                color = AccentBlue,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
 
-        // Action Buttons
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // Primary CTA
+        Button(
+            onClick = onUpdateClick,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+        ) {
+            Icon(
+                imageVector = Icons.Default.CloudDownload,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = if (hasPartial) "Resume Download" else "Update Now",
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Secondary Actions: Skip Version | Remind in 24h
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             TextButton(
-                onClick = onDismissClick,
+                onClick = onSkipVersionClick,
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Text("Later", color = TextSecondary, fontSize = 14.sp)
+                Text("Skip Version", color = TextTertiary, fontSize = 13.sp)
             }
 
-            Spacer(modifier = Modifier.width(10.dp))
-
-            Button(
-                onClick = onUpdateClick,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+            OutlinedButton(
+                onClick = onRemindLaterClick,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SurfaceBorder),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary)
             ) {
-                Icon(
-                    imageVector = Icons.Default.CloudDownload,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Download & Install", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("Remind in 24h", fontSize = 13.sp)
             }
         }
     }
@@ -533,108 +592,173 @@ fun ReleaseNotesDialog(
         }
     }
 
-    Dialog(onDismissRequest = onDismissRequest) {
-        Surface(
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.setWindowAnimations(0)
+        }
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 420.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = SurfaceDefault,
-            border = BorderStroke(1.dp, SurfaceBorder),
-            shadowElevation = 20.dp
+                .padding(horizontal = 20.dp),
+            contentAlignment = Alignment.Center
         ) {
-            Column(
+            Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(22.dp)
+                    .widthIn(max = 420.dp),
+                shape = RoundedCornerShape(24.dp),
+                color = SurfaceDefault,
+                border = BorderStroke(1.dp, SurfaceBorder),
+                shadowElevation = 20.dp
             ) {
-                // Header
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(22.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            shape = CircleShape,
-                            color = Color(0xFF8B5CF6).copy(alpha = 0.15f),
-                            modifier = Modifier.size(38.dp)
+                    // Header
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = Color(0xFFA78BFA),
-                                    modifier = Modifier.size(20.dp)
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0xFF8B5CF6).copy(alpha = 0.15f),
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = Color(0xFFA78BFA),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.width(12.dp))
+
+                            Column {
+                                Text(
+                                    text = "What's New in Clotube v${BuildConfig.VERSION_NAME}",
+                                    color = TextPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Latest Release Highlights",
+                                    color = TextTertiary,
+                                    fontSize = 12.sp
                                 )
                             }
                         }
 
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        Column {
-                            Text(
-                                text = "What's New",
-                                color = TextPrimary,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Version ${BuildConfig.VERSION_NAME}",
-                                color = TextTertiary,
-                                fontSize = 12.sp
+                        IconButton(
+                            onClick = onDismissRequest,
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
 
-                    IconButton(
-                        onClick = onDismissRequest,
-                        modifier = Modifier.size(32.dp)
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // Scrollable notes
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        color = CanvasDeep,
+                        border = BorderStroke(1.dp, SurfaceBorder)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close",
-                            tint = TextSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(14.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            if (notesText == null) {
+                                Text(
+                                    text = "Loading release notes...",
+                                    color = TextSecondary,
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp
+                                )
+                            } else {
+                                FormattedReleaseNotesBody(notes = notesText.orEmpty())
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    Button(
+                        onClick = onDismissRequest,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)
+                    ) {
+                        Text("Got it", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
+            }
+        }
+    }
+}
 
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Scrollable notes
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 280.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    color = CanvasDeep,
-                    border = BorderStroke(1.dp, SurfaceBorder)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(14.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
+@Composable
+private fun FormattedReleaseNotesBody(notes: String) {
+    val lines = remember(notes) {
+        notes.replace("\r\n", "\n").lines()
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        lines.forEach { rawLine ->
+            val trimmed = rawLine.trim()
+            when {
+                trimmed.isEmpty() -> Spacer(modifier = Modifier.height(4.dp))
+                trimmed.startsWith("#") -> {
+                    val heading = trimmed.trimStart('#').trim()
+                    if (heading.isNotEmpty()) {
                         Text(
-                            text = notesText ?: "Loading release notes...",
+                            text = heading.replace("**", ""),
                             color = TextPrimary,
                             fontSize = 13.sp,
-                            lineHeight = 19.sp
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(top = 4.dp)
                         )
                     }
                 }
-
-                Spacer(modifier = Modifier.height(18.dp))
-
-                Button(
-                    onClick = onDismissRequest,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)
-                ) {
-                    Text("Got it", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
+                    val bulletText = trimmed.drop(2).trim().replace("**", "")
+                    Text(
+                        text = "• $bulletText",
+                        color = TextSecondary,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp
+                    )
+                }
+                else -> {
+                    Text(
+                        text = trimmed.replace("**", ""),
+                        color = TextSecondary,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp
+                    )
                 }
             }
         }

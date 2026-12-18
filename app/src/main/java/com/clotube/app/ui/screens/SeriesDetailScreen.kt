@@ -73,7 +73,6 @@ import com.clotube.app.model.Series
 import com.clotube.app.model.TvSeries
 import com.clotube.app.data.DownloadStatus
 import com.clotube.app.ui.components.ClotubeVideoPlayer
-import org.videolan.libvlc.MediaPlayer
 import com.clotube.app.ui.components.EpisodeItemRow
 import com.clotube.app.ui.components.SeasonTabChip
 import com.clotube.app.ui.components.shimmerEffect
@@ -299,9 +298,6 @@ fun SeriesDetailScreen(
     val currentOnBackClick by rememberUpdatedState(onBackClick)
     val currentStartPlayback by rememberUpdatedState(::startEpisodePlayback)
 
-    val stableOnPlayerCreated = remember(viewModel) {
-        { epPlayer: MediaPlayer -> viewModel.registerActivePlayer(epPlayer) }
-    }
     val stableOnFullscreenChanged = remember(series.id) {
         { newFs: Boolean -> isFullscreen = newFs }
     }
@@ -392,7 +388,6 @@ fun SeriesDetailScreen(
             targetResumePosMs = targetResumePosMs,
             targetDurationMs = targetDurationMs,
             onFullscreenChanged = stableOnFullscreenChanged,
-            onPlayerCreated = stableOnPlayerCreated,
             onPreviousEpisode = stableOnPreviousEpisode,
             onNextEpisode = stableOnNextEpisode,
             onClosePlayer = stableOnClosePlayer,
@@ -465,7 +460,6 @@ private fun SeriesTopPlayerViewport(
     targetResumePosMs: Long,
     targetDurationMs: Long,
     onFullscreenChanged: (Boolean) -> Unit,
-    onPlayerCreated: (MediaPlayer) -> Unit,
     onPreviousEpisode: (() -> Unit)?,
     onNextEpisode: (() -> Unit)?,
     onClosePlayer: () -> Unit,
@@ -509,7 +503,6 @@ private fun SeriesTopPlayerViewport(
                 nextEpisode = nextEpisode,
                 isFullscreen = isFullscreen,
                 onFullscreenChanged = onFullscreenChanged,
-                onPlayerCreated = onPlayerCreated,
                 onPreviousEpisode = onPreviousEpisode,
                 onNextEpisode = onNextEpisode,
                 onClosePlayer = onClosePlayer,
@@ -1104,7 +1097,6 @@ fun SeriesDetailScreen(
     accessToken: String? = null,
     onNavigateBack: () -> Unit,
     onOpenFullscreen: (fileId: String, title: String, seriesId: String, episodeQueue: List<Episode>) -> Unit = { _, _, _, _ -> },
-    onRegisterActivePlayer: ((org.videolan.libvlc.MediaPlayer?) -> Unit)? = null,
     viewModel: VideoViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
 ) {
     val effectiveAutoPlayId = autoPlayEpisodeId ?: initialEpisodeId

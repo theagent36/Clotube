@@ -1,6 +1,7 @@
 package com.clotube.app.ui.components
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
@@ -24,7 +25,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Forward30
+import androidx.compose.material.icons.filled.Forward5
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Replay30
+import androidx.compose.material.icons.filled.Replay5
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Pause
@@ -32,6 +37,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,6 +48,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,77 +62,79 @@ import com.clotube.app.util.triggerNavigationHaptic
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.videolan.libvlc.MediaPlayer
+import androidx.annotation.OptIn
+import androidx.media3.common.C as Media3C
+import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import java.util.Locale
 
-// Defensive LibVLC accessors to prevent "can't get VLCObject instance" crashes
-val MediaPlayer?.safeTime: Long
-    get() = try {
-        if (this != null && !isReleased) time else 0L
-    } catch (_: Throwable) {
-        0L
+private const val OVERLAY_TRACK_TYPE_AUDIO = 1
+private const val OVERLAY_TRACK_TYPE_TEXT = 3
+
+private data class OverlayMedia3Track(
+    val flatIndex: Int,
+    val mediaTrackGroup: TrackGroup,
+    val trackIndex: Int,
+    val name: String,
+    val isSelected: Boolean
+)
+
+@OptIn(UnstableApi::class)
+private fun extractOverlayTracks(tracks: Tracks, trackType: Int): List<OverlayMedia3Track> {
+    val result = mutableListOf<OverlayMedia3Track>()
+    var flatIdx = 0
+    for (group in tracks.groups) {
+        if (group.type != trackType) continue
+        val mediaGroup = group.mediaTrackGroup
+        for (i in 0 until group.length) {
+            if (!group.isTrackSupported(i)) continue
+            val format = group.getTrackFormat(i)
+            val lang = format.language?.trim().orEmpty()
+            val label = format.label?.trim().orEmpty()
+            val langName = if (lang.isNotBlank() && !lang.equals("und", ignoreCase = true)) {
+                Locale.forLanguageTag(lang).getDisplayLanguage(Locale.ENGLISH).takeIf { it.isNotBlank() && !it.equals(lang, ignoreCase = true) }
+            } else null
+            val baseLabel = when {
+                label.isNotBlank() -> label
+                langName != null -> langName
+                lang.isNotBlank() && !lang.equals("und", ignoreCase = true) -> lang.uppercase(Locale.ROOT)
+                else -> "Track ${flatIdx + 1}"
+            }
+            val displayName = if (lang.isNotBlank() &&
+                !lang.equals("und", ignoreCase = true) &&
+                !baseLabel.contains(lang, ignoreCase = true)
+            ) {
+                "$baseLabel [$lang]"
+            } else {
+                baseLabel
+            }
+            result.add(
+                OverlayMedia3Track(
+                    flatIndex = flatIdx,
+                    mediaTrackGroup = mediaGroup,
+                    trackIndex = i,
+                    name = displayName,
+                    isSelected = group.isTrackSelected(i)
+                )
+            )
+            flatIdx++
+        }
     }
-
-val MediaPlayer?.safeLength: Long
-    get() = try {
-        if (this != null && !isReleased) length else 0L
-    } catch (_: Throwable) {
-        0L
-    }
-
-val MediaPlayer?.safeIsPlaying: Boolean
-    get() = try {
-        if (this != null && !isReleased) isPlaying else false
-    } catch (_: Throwable) {
-        false
-    }
-
-val MediaPlayer?.safeRate: Float
-    get() = try {
-        if (this != null && !isReleased) rate else 1.0f
-    } catch (_: Throwable) {
-        1.0f
-    }
-
-fun MediaPlayer?.safePlay() {
-    if (this == null || isReleased) return
-    try {
-        play()
-    } catch (_: Throwable) {}
+    return result
 }
 
-fun MediaPlayer?.safePause() {
-    if (this == null || isReleased) return
-    try {
-        pause()
-    } catch (_: Throwable) {}
+private fun ExoPlayer.overlayPositionMs(): Long {
+    val pos = currentPosition
+    return if (pos != Media3C.TIME_UNSET && pos >= 0L) pos else 0L
 }
 
-fun MediaPlayer?.safeSetTime(targetMs: Long) {
-    if (this == null || isReleased) return
-    try {
-        time = targetMs
-    } catch (_: Throwable) {}
-}
-
-fun MediaPlayer?.safeSetRate(targetRate: Float) {
-    if (this == null || isReleased) return
-    try {
-        rate = targetRate
-    } catch (_: Throwable) {}
-}
-
-fun MediaPlayer?.safeSetAspectRatio(targetRatio: String?) {
-    if (this == null || isReleased) return
-    try {
-        aspectRatio = targetRatio
-    } catch (_: Throwable) {}
-}
-
-fun safeSetVideoScale(player: MediaPlayer?, scale: MediaPlayer.ScaleType) {
-    if (player == null || player.isReleased) return
-    try {
-        player.videoScale = scale
-    } catch (_: Throwable) {}
+private fun ExoPlayer.overlayDurationMs(): Long {
+    val dur = duration
+    return if (dur != Media3C.TIME_UNSET && dur > 0L) dur else 0L
 }
 
 enum class VideoScaleMode(val label: String) {
@@ -147,10 +156,10 @@ enum class SeekRippleDirection {
  * - Floating Bottom Scrubber with cobalt/white track and monospace elapsed/countdown timestamps.
  * - 3.5s Inactivity Auto-Fade, single-tap HUD toggle, and double-tap ±10s seek ripple.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, UnstableApi::class)
 @Composable
 fun PlayerControlsOverlay(
-    mediaPlayer: MediaPlayer,
+    exoPlayer: ExoPlayer,
     durationMs: Long,
     currentPositionMs: Long,
     episodeTitle: String,
@@ -162,7 +171,10 @@ fun PlayerControlsOverlay(
     isFullscreen: Boolean = false,
     onToggleFullscreen: (() -> Unit)? = null,
     nextEpisode: Episode? = null,
-    onPlayNext: ((Episode) -> Unit)? = null
+    onPlayNext: ((Episode) -> Unit)? = null,
+    onScaleModeChanged: ((VideoScaleMode) -> Unit)? = null,
+    seekStepSeconds: Int = 10,
+    cinemaColorEnhancement: Boolean = false
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -170,12 +182,11 @@ fun PlayerControlsOverlay(
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val coroutineScope = rememberCoroutineScope()
+    val effectiveSeekStepSec = seekStepSeconds.coerceIn(5, 30)
+    val seekStepMs = effectiveSeekStepSec * 1000L
+    var showRemainingTime by rememberSaveable { mutableStateOf(false) }
 
-    fun getSafeCurrentTime(): Long = try {
-        if (!mediaPlayer.isReleased) mediaPlayer.time else currentPositionMs
-    } catch (_: Throwable) {
-        currentPositionMs
-    }
+    fun getSafeCurrentTime(): Long = exoPlayer.overlayPositionMs().takeIf { it > 0L } ?: currentPositionMs
 
     val defaultToggleFullscreen: () -> Unit = {
         activity?.let { act ->
@@ -195,7 +206,7 @@ fun PlayerControlsOverlay(
     }
     val effectiveBuffering = isBuffering || internalBuffering
 
-    var isPlaying by remember { mutableStateOf(mediaPlayer.safeIsPlaying) }
+    var isPlaying by remember { mutableStateOf(exoPlayer.isPlaying) }
     var isPlaybackEnded by remember { mutableStateOf(false) }
     var hasStartedOnce by remember { mutableStateOf(false) }
     var hideJob by remember { mutableStateOf<Job?>(null) }
@@ -210,23 +221,7 @@ fun PlayerControlsOverlay(
         }
         if (lastAppliedScaleMode == currentScaleMode) return@LaunchedEffect
         lastAppliedScaleMode = currentScaleMode
-        when (currentScaleMode) {
-            VideoScaleMode.FIT -> {
-                safeSetVideoScale(mediaPlayer, MediaPlayer.ScaleType.SURFACE_BEST_FIT)
-                mediaPlayer.safeSetAspectRatio(null)
-            }
-            VideoScaleMode.FILL -> {
-                safeSetVideoScale(mediaPlayer, MediaPlayer.ScaleType.SURFACE_FIT_SCREEN)
-                mediaPlayer.safeSetAspectRatio(null)
-            }
-            VideoScaleMode.STRETCH -> {
-                safeSetVideoScale(mediaPlayer, MediaPlayer.ScaleType.SURFACE_FILL)
-                mediaPlayer.safeSetAspectRatio(null)
-            }
-        }
-        try {
-            if (!mediaPlayer.isReleased) mediaPlayer.updateVideoSurfaces()
-        } catch (_: Throwable) {}
+        onScaleModeChanged?.invoke(currentScaleMode)
     }
 
     // Quick Double-Tap Seek Ripple Animation
@@ -240,12 +235,12 @@ fun PlayerControlsOverlay(
         }
     }
 
-    // Local dragging state isolation: decouples slider thumb & timestamps from LibVLC events
+    // Local dragging state isolation: decouples slider thumb & timestamps from player events
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
     var playbackPositionMs by remember(currentPositionMs) { mutableLongStateOf(currentPositionMs) }
 
-    val totalDurationMs = if (durationMs > 0L) durationMs else mediaPlayer.safeLength.coerceAtLeast(1L)
+    val totalDurationMs = if (durationMs > 0L) durationMs else exoPlayer.overlayDurationMs().coerceAtLeast(1L)
     val currentTimeMs = playbackPositionMs
 
     val actualFraction = if (totalDurationMs > 0L) {
@@ -283,52 +278,53 @@ fun PlayerControlsOverlay(
         }
     }
 
-    // LibVLC Event Synchronization with Dragging Isolation
-    DisposableEffect(mediaPlayer) {
-        val listener = MediaPlayer.EventListener { event ->
-            if (mediaPlayer.isReleased) return@EventListener
-            try {
-                when (event.type) {
-                    MediaPlayer.Event.Buffering -> {
-                        internalBuffering = event.buffering < 100f
-                    }
-                    MediaPlayer.Event.Playing -> {
-                        isPlaying = true
-                        isPlaybackEnded = false
-                        hasStartedOnce = true
+    // Media3 Event Synchronization with Dragging Isolation
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> internalBuffering = true
+                    Player.STATE_READY -> {
                         internalBuffering = false
+                        isPlaybackEnded = false
                     }
-                    MediaPlayer.Event.Paused, MediaPlayer.Event.Stopped -> isPlaying = false
-                    MediaPlayer.Event.EndReached -> {
+                    Player.STATE_ENDED -> {
                         isPlaying = false
                         isPlaybackEnded = true
                         internalBuffering = false
                     }
-                    MediaPlayer.Event.EncounteredError -> {
+                    Player.STATE_IDLE -> {
+                        isPlaying = false
                         internalBuffering = false
                     }
-                    MediaPlayer.Event.TimeChanged -> {
-                        if (event.timeChanged > 0L) {
-                            isPlaying = true
-                            hasStartedOnce = true
-                            internalBuffering = false
-                        }
-                        if (!isDragging && !mediaPlayer.isReleased) {
-                            playbackPositionMs = event.timeChanged.coerceAtLeast(0L)
-                        }
-                    }
                 }
-            } catch (_: Throwable) {}
+            }
+
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                if (playing) {
+                    isPlaybackEnded = false
+                    hasStartedOnce = true
+                    internalBuffering = false
+                }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                internalBuffering = false
+            }
         }
-        if (!mediaPlayer.isReleased) {
-            try {
-                mediaPlayer.setEventListener(listener)
-            } catch (_: Throwable) {}
-        }
+        exoPlayer.addListener(listener)
         onDispose {
-            try {
-                mediaPlayer.setEventListener(null)
-            } catch (_: Throwable) {}
+            exoPlayer.removeListener(listener)
+        }
+    }
+
+    LaunchedEffect(exoPlayer, isDragging) {
+        while (true) {
+            delay(300L)
+            if (!isDragging && exoPlayer.isPlaying) {
+                playbackPositionMs = exoPlayer.overlayPositionMs()
+            }
         }
     }
 
@@ -344,7 +340,7 @@ fun PlayerControlsOverlay(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
+            .pointerInput(seekStepMs) {
                 detectTapGestures(
                     onTap = {
                         isVisible = !isVisible
@@ -353,11 +349,11 @@ fun PlayerControlsOverlay(
                     onDoubleTap = { offset ->
                         val isLeft = offset.x < size.width / 2f
                         if (isLeft) {
-                            seekDelta(-10_000L)
+                            seekDelta(-seekStepMs)
                             seekRippleDirection = SeekRippleDirection.BACKWARD
                             seekRippleTrigger++
                         } else {
-                            seekDelta(10_000L)
+                            seekDelta(seekStepMs)
                             seekRippleDirection = SeekRippleDirection.FORWARD
                             seekRippleTrigger++
                         }
@@ -365,6 +361,15 @@ fun PlayerControlsOverlay(
                 )
             }
     ) {
+        // Subtle non-blocking cinema warmth tint overlay when enabled
+        if (cinemaColorEnhancement) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x0AFFD8A8))
+            )
+        }
+
         // Double-Tap Seek Ripple Animation
         AnimatedVisibility(
             visible = seekRippleDirection != null,
@@ -391,13 +396,17 @@ fun PlayerControlsOverlay(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Replay10,
-                                contentDescription = "Rewind 10 seconds",
+                                imageVector = when (effectiveSeekStepSec) {
+                                    5 -> Icons.Default.Replay5
+                                    30 -> Icons.Default.Replay30
+                                    else -> Icons.Default.Replay10
+                                },
+                                contentDescription = "Rewind $effectiveSeekStepSec seconds",
                                 tint = Color.White,
                                 modifier = Modifier.size(46.dp)
                             )
                             Text(
-                                text = "10 seconds",
+                                text = "-${effectiveSeekStepSec}s",
                                 color = Color.White,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
@@ -422,13 +431,17 @@ fun PlayerControlsOverlay(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Forward10,
-                                contentDescription = "Forward 10 seconds",
+                                imageVector = when (effectiveSeekStepSec) {
+                                    5 -> Icons.Default.Forward5
+                                    30 -> Icons.Default.Forward30
+                                    else -> Icons.Default.Forward10
+                                },
+                                contentDescription = "Forward $effectiveSeekStepSec seconds",
                                 tint = Color.White,
                                 modifier = Modifier.size(46.dp)
                             )
                             Text(
-                                text = "10 seconds",
+                                text = "+${effectiveSeekStepSec}s",
                                 color = Color.White,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
@@ -598,18 +611,22 @@ fun PlayerControlsOverlay(
                     horizontalArrangement = Arrangement.spacedBy(36.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Rewind 10s
+                    // Rewind by configured seekStepSeconds
                     val rewindInteractionSource = remember { MutableInteractionSource() }
                     IconButton(
-                        onClick = { seekDelta(-10_000L) },
+                        onClick = { seekDelta(-seekStepMs) },
                         interactionSource = rewindInteractionSource,
                         modifier = Modifier
                             .appleTvPressable(rewindInteractionSource, pressedScale = 0.88f)
                             .size(44.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Replay10,
-                            contentDescription = "Rewind 10s",
+                            imageVector = when (effectiveSeekStepSec) {
+                                5 -> Icons.Default.Replay5
+                                30 -> Icons.Default.Replay30
+                                else -> Icons.Default.Replay10
+                            },
+                            contentDescription = "Rewind ${effectiveSeekStepSec}s",
                             tint = Color.White.copy(alpha = 0.85f),
                             modifier = Modifier.size(36.dp)
                         )
@@ -629,13 +646,14 @@ fun PlayerControlsOverlay(
                             ) {
                                 view.triggerClickHaptic()
                                 resetTimer()
-                                if (mediaPlayer.safeIsPlaying) {
+                                if (exoPlayer.isPlaying) {
                                     isPlaying = false
-                                    mediaPlayer.safePause()
+                                    exoPlayer.pause()
                                 } else {
-                                    val totalDur = if (totalDurationMs > 0L) totalDurationMs else mediaPlayer.safeLength
+                                    val totalDur = if (totalDurationMs > 0L) totalDurationMs else exoPlayer.overlayDurationMs()
                                     val isEofOrEnded = isPlaybackEnded ||
-                                            (!mediaPlayer.safeIsPlaying && mediaPlayer.safeTime <= 0L && hasStartedOnce) ||
+                                            exoPlayer.playbackState == Player.STATE_ENDED ||
+                                            (!exoPlayer.isPlaying && exoPlayer.overlayPositionMs() <= 0L && hasStartedOnce) ||
                                             (totalDur > 0L && currentTimeMs >= totalDur - 1500L)
                                     if (isEofOrEnded) {
                                         val startMs = if (totalDur > 0L && currentTimeMs >= totalDur - 5000L) 0L else currentTimeMs.coerceAtLeast(0L)
@@ -645,7 +663,7 @@ fun PlayerControlsOverlay(
                                         onSeekTo(startMs)
                                     } else {
                                         isPlaying = true
-                                        mediaPlayer.safePlay()
+                                        exoPlayer.play()
                                     }
                                 }
                             },
@@ -667,18 +685,22 @@ fun PlayerControlsOverlay(
                         }
                     }
 
-                    // Forward 10s
+                    // Forward by configured seekStepSeconds
                     val forwardInteractionSource = remember { MutableInteractionSource() }
                     IconButton(
-                        onClick = { seekDelta(10_000L) },
+                        onClick = { seekDelta(seekStepMs) },
                         interactionSource = forwardInteractionSource,
                         modifier = Modifier
                             .appleTvPressable(forwardInteractionSource, pressedScale = 0.88f)
                             .size(44.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Forward10,
-                            contentDescription = "Forward 10s",
+                            imageVector = when (effectiveSeekStepSec) {
+                                5 -> Icons.Default.Forward5
+                                30 -> Icons.Default.Forward30
+                                else -> Icons.Default.Forward10
+                            },
+                            contentDescription = "Forward ${effectiveSeekStepSec}s",
                             tint = Color.White.copy(alpha = 0.85f),
                             modifier = Modifier.size(36.dp)
                         )
@@ -686,20 +708,37 @@ fun PlayerControlsOverlay(
                 }
 
                 // ========================================================
-                // 3. FLOATING BOTTOM SCRUBBER HUD
+                // 3. FLOATING BOTTOM SCRUBBER HUD (Inline [Current] [Scrubber] [Total / -Remaining])
                 // ========================================================
-                Column(
+                val bottomBarModifier = if (isFullscreen) {
+                    Modifier
+                        .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                } else {
+                    Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                }
+                Row(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 24.dp)
+                        .then(bottomBarModifier)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
-                        ) { resetTimer() }
+                        ) { resetTimer() },
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Text(
+                        text = formatTime(displayedCurrentTimeMs),
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+
                     Slider(
                         value = displayFraction,
                         onValueChange = { frac ->
@@ -720,33 +759,45 @@ fun PlayerControlsOverlay(
                             inactiveTrackColor = Color(0x33FFFFFF)
                         ),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(28.dp)
+                            .weight(1f)
+                            .padding(horizontal = 8.dp)
+                            .height(if (isFullscreen) 36.dp else 32.dp)
                     )
 
                     val remainingMs = (totalDurationMs - displayedCurrentTimeMs).coerceAtLeast(0L)
                     val remainingFormatted = if (totalDurationMs > 0L) "-${formatTime(remainingMs)}" else "--:--"
+                    val rightTimeText = if (showRemainingTime) {
+                        remainingFormatted
+                    } else if (totalDurationMs > 0L) {
+                        formatTime(totalDurationMs)
+                    } else {
+                        "--:--"
+                    }
+                    val timeInteractionSource = remember { MutableInteractionSource() }
+                    val rightMinWidth = if (totalDurationMs >= 3_600_000L) 60.dp else 44.dp
 
-                    Row(
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .widthIn(min = rightMinWidth)
+                            .clickable(
+                                interactionSource = timeInteractionSource,
+                                indication = null
+                            ) {
+                                showRemainingTime = !showRemainingTime
+                                resetTimer()
+                            }
+                            .padding(horizontal = 2.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.CenterEnd
                     ) {
                         Text(
-                            text = formatTime(displayedCurrentTimeMs),
-                            color = Color.White,
-                            fontSize = 12.sp,
+                            text = rightTimeText,
+                            color = if (showRemainingTime) Color(0xFFFFFFFF) else Color(0xFFCBD5E1),
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = remainingFormatted,
-                            color = Color(0xFF94A3B8),
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -775,10 +826,10 @@ fun PlayerControlsOverlay(
     // ========================================================
     if (showQuickSettingsSheet) {
         PlayerQuickSettingsSheet(
-            mediaPlayer = mediaPlayer,
-            currentSpeed = mediaPlayer.safeRate.takeIf { it > 0f } ?: 1.0f,
+            exoPlayer = exoPlayer,
+            currentSpeed = exoPlayer.playbackParameters.speed.takeIf { it > 0f } ?: 1.0f,
             onSpeedChange = { newRate ->
-                mediaPlayer.safeSetRate(newRate)
+                exoPlayer.setPlaybackSpeed(newRate)
             },
             currentScaleMode = currentScaleMode,
             onScaleModeChange = { newMode ->
@@ -795,10 +846,10 @@ fun PlayerControlsOverlay(
 /**
  * Sleek glass modal bottom sheet containing audio, subtitles, speed, and aspect ratio controls.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, UnstableApi::class)
 @Composable
 fun PlayerQuickSettingsSheet(
-    mediaPlayer: MediaPlayer,
+    exoPlayer: ExoPlayer,
     currentSpeed: Float,
     onSpeedChange: (Float) -> Unit,
     currentScaleMode: VideoScaleMode,
@@ -808,10 +859,21 @@ fun PlayerQuickSettingsSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    var selectedAudioTrackId by remember { mutableIntStateOf(mediaPlayer.safeAudioTrack) }
-    var selectedSubtitleTrackId by remember { mutableIntStateOf(mediaPlayer.safeSpuTrack) }
-    val audioTracks = remember { mediaPlayer.safeAudioTracks?.toList() ?: emptyList() }
-    val spuTracks = remember { mediaPlayer.safeSpuTracks?.toList() ?: emptyList() }
+    var trackRevision by remember { mutableIntStateOf(0) }
+    val audioTracks = remember(trackRevision, exoPlayer.currentTracks) {
+        extractOverlayTracks(exoPlayer.currentTracks, OVERLAY_TRACK_TYPE_AUDIO)
+    }
+    val spuTracks = remember(trackRevision, exoPlayer.currentTracks) {
+        extractOverlayTracks(exoPlayer.currentTracks, OVERLAY_TRACK_TYPE_TEXT)
+    }
+    val isSubtitleDisabled = exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(OVERLAY_TRACK_TYPE_TEXT) ||
+        spuTracks.none { it.isSelected }
+    var selectedAudioTrackId by remember(audioTracks) {
+        mutableIntStateOf(audioTracks.firstOrNull { it.isSelected }?.flatIndex ?: -1)
+    }
+    var selectedSubtitleTrackId by remember(spuTracks, isSubtitleDisabled) {
+        mutableIntStateOf(if (isSubtitleDisabled) -1 else spuTracks.firstOrNull { it.isSelected }?.flatIndex ?: -1)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -874,15 +936,19 @@ fun PlayerQuickSettingsSheet(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     items(audioTracks) { track ->
-                        val isSelected = (track.id == selectedAudioTrackId)
+                        val isSelected = (track.flatIndex == selectedAudioTrackId)
                         QuickSettingChip(
-                            label = track.name.ifBlank { "Track ${track.id}" },
+                            label = track.name,
                             isSelected = isSelected,
                             onClick = {
-                                selectedAudioTrackId = track.id
-                                mediaPlayer.safeSetAudioTrack(track.id)
+                                selectedAudioTrackId = track.flatIndex
+                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                    .buildUpon()
+                                    .setOverrideForType(TrackSelectionOverride(track.mediaTrackGroup, track.trackIndex))
+                                    .build()
+                                trackRevision++
                                 coroutineScope.launch(kotlinx.coroutines.NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
-                                    PlaybackTrackPreferences.saveAudioSelection(context, track.id, track.name)
+                                    PlaybackTrackPreferences.saveAudioSelection(context, track.flatIndex, track.name)
                                 }
                             }
                         )
@@ -917,7 +983,12 @@ fun PlayerQuickSettingsSheet(
                         isSelected = (selectedSubtitleTrackId == -1),
                         onClick = {
                             selectedSubtitleTrackId = -1
-                            mediaPlayer.safeSetSpuTrack(-1)
+                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                .buildUpon()
+                                .clearOverridesOfType(OVERLAY_TRACK_TYPE_TEXT)
+                                .setTrackTypeDisabled(OVERLAY_TRACK_TYPE_TEXT, true)
+                                .build()
+                            trackRevision++
                             coroutineScope.launch(kotlinx.coroutines.NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
                                 PlaybackTrackPreferences.saveSubtitleSelection(context, -1, "Off", -1)
                             }
@@ -925,21 +996,23 @@ fun PlayerQuickSettingsSheet(
                     )
                 }
                 items(spuTracks) { track ->
-                    if (track.id != -1) {
-                        val isSelected = (track.id == selectedSubtitleTrackId)
-                        QuickSettingChip(
-                            label = track.name.ifBlank { "Subtitle ${track.id}" },
-                            isSelected = isSelected,
-                            onClick = {
-                                selectedSubtitleTrackId = track.id
-                                mediaPlayer.safeSetSpuTrack(track.id)
-                                val activeIndex = spuTracks.filter { it.id != -1 }.indexOfFirst { it.id == track.id }
-                                coroutineScope.launch(kotlinx.coroutines.NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
-                                    PlaybackTrackPreferences.saveSubtitleSelection(context, track.id, track.name, activeIndex)
-                                }
+                    val isSelected = (track.flatIndex == selectedSubtitleTrackId)
+                    QuickSettingChip(
+                        label = track.name,
+                        isSelected = isSelected,
+                        onClick = {
+                            selectedSubtitleTrackId = track.flatIndex
+                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                .buildUpon()
+                                .setTrackTypeDisabled(OVERLAY_TRACK_TYPE_TEXT, false)
+                                .setOverrideForType(TrackSelectionOverride(track.mediaTrackGroup, track.trackIndex))
+                                .build()
+                            trackRevision++
+                            coroutineScope.launch(kotlinx.coroutines.NonCancellable + kotlinx.coroutines.Dispatchers.IO) {
+                                PlaybackTrackPreferences.saveSubtitleSelection(context, track.flatIndex, track.name, track.flatIndex)
                             }
-                        )
-                    }
+                        }
+                    )
                 }
             }
 
@@ -1036,7 +1109,12 @@ fun QuickSettingChip(
 
 private fun formatTime(ms: Long): String {
     val sec = (ms / 1000).coerceAtLeast(0)
-    val m = sec / 60
+    val h = sec / 3600
+    val m = (sec % 3600) / 60
     val s = sec % 60
-    return String.format(java.util.Locale.US, "%02d:%02d", m, s)
+    return if (h > 0) {
+        String.format(java.util.Locale.US, "%02d:%02d:%02d", h, m, s)
+    } else {
+        String.format(java.util.Locale.US, "%02d:%02d", m, s)
+    }
 }

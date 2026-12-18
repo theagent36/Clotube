@@ -45,11 +45,6 @@ class SeriesDetailViewModel(application: Application) : AndroidViewModel(applica
     private val authRepository = GoogleAuthRepository(application)
     private val seriesRepository = SeriesRepository(authRepository)
     val playbackHistoryManager = PlaybackHistoryManager(application)
-    val vlcPlayerManager = com.clotube.app.media.VlcPlayerManager(
-        context = application,
-        tokenProvider = { getValidAccessToken() }
-    )
-    val mediaPlayer: org.videolan.libvlc.MediaPlayer get() = vlcPlayerManager.mediaPlayer
 
     private val _uiState = MutableStateFlow(SeriesDetailUiState())
     val uiState: StateFlow<SeriesDetailUiState> = _uiState.asStateFlow()
@@ -256,7 +251,6 @@ class SeriesDetailViewModel(application: Application) : AndroidViewModel(applica
 
     override fun onCleared() {
         super.onCleared()
-        vlcPlayerManager.release()
     }
 
     fun saveCurrentEpisodeProgress() {}

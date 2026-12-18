@@ -9,23 +9,6 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.annotation.Keep
-import org.videolan.libvlc.Media
-
-/**
- * Global LibVLC Media configuration helper ensuring consistent network caching,
- * resilience against transient socket drops, and start-time seeking across all video players.
- */
-@Keep
-fun Media.applyClotubeMediaOptions(startTimeSeconds: Long = 0L) {
-    addOption(":network-caching=1500")
-    addOption(":file-caching=1500")
-    addOption(":live-caching=1500")
-    addOption(":audio-time-stretch")
-    addOption("--no-sub-autodetect-file")
-    if (startTimeSeconds > 0L) {
-        addOption(":start-time=$startTimeSeconds")
-    }
-}
 
 /**
  * Lifecycle-aware network monitor tracking active network interfaces and disconnects.

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,16 +31,22 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.clotube.app.BuildConfig
+import com.clotube.app.data.AppSettingsPreferences
+import com.clotube.app.data.AppSettingsState
 import com.clotube.app.data.ByocConfigManager
 import com.clotube.app.data.MetadataDiskCache
 import com.clotube.app.data.PlaybackTrackPreferences
 import com.clotube.app.data.TrackPreferenceState
+import com.clotube.app.diagnostics.ClotubeDiagnosticsLogger
 import com.clotube.app.network.ClotubeNetworkMonitor
 import com.clotube.app.ui.components.AppUpdateDialog
 import com.clotube.app.ui.components.ByocSetupBottomSheet
@@ -91,11 +98,21 @@ fun SettingsScreen(
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showFullResetDialog by remember { mutableStateOf(false) }
     var showResetTracksDialog by remember { mutableStateOf(false) }
+    var showAudioLanguageDialog by remember { mutableStateOf(false) }
+    var showDefaultSubtitleDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showReleaseNotesDialog by remember { mutableStateOf(false) }
     var showByocSheet by remember { mutableStateOf(false) }
+    var showAudioLangSheet by remember { mutableStateOf(false) }
+    var showResetDefaultsDialog by remember { mutableStateOf(false) }
+    var diagnosticsSizeBytes by remember { mutableLongStateOf(0L) }
+    var isExportingDiagnostics by remember { mutableStateOf(false) }
 
     val byocConfig by ByocConfigManager.configFlow.collectAsState()
+
+    val appSettings by remember(context) {
+        AppSettingsPreferences.settingsFlow(context)
+    }.collectAsState(initial = AppSettingsState())
 
     LaunchedEffect(Unit) {
         ByocConfigManager.ensureLoaded(context)
@@ -104,6 +121,8 @@ fun SettingsScreen(
     // Reactive sticky track preferences
     val trackPrefs by PlaybackTrackPreferences.getTrackPreferencesFlow(context)
         .collectAsState(initial = TrackPreferenceState())
+    val defaultSubtitleMode by PlaybackTrackPreferences.defaultSubtitleStateFlow(context)
+        .collectAsState(initial = trackPrefs.defaultSubtitleState)
 
     // Asynchronous Storage Metrics Calculation
     var storageMetrics by remember { mutableStateOf(StorageMetrics(isCalculating = true)) }
@@ -118,6 +137,9 @@ fun SettingsScreen(
 
     LaunchedEffect(Unit) {
         refreshStorageMetrics()
+        diagnosticsSizeBytes = withContext(Dispatchers.IO) {
+            ClotubeDiagnosticsLogger.getLogSizeBytes(context)
+        }
     }
 
     // Folder Picker Dialog
@@ -305,6 +327,354 @@ fun SettingsScreen(
         )
     }
 
+    // Preferred Audio Language Picker Dialog (single-pass deterministic layout, zero window-animation flicker)
+    if (showAudioLanguageDialog) {
+        val audioLanguageOptions = listOf(
+            "Original",
+            "English",
+            "Hindi",
+            "Bengali",
+            "Japanese",
+            "Tamil",
+            "Telugu",
+            "Korean",
+            "Spanish",
+            "French",
+            "German"
+        )
+        val currentAudioDisplay = PlaybackTrackPreferences.formatAudioLanguageDisplay(trackPrefs.preferredAudioLang)
+
+        BasicAlertDialog(
+            onDismissRequest = { showAudioLanguageDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 400.dp)
+        ) {
+            val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+            SideEffect {
+                dialogWindow?.setWindowAnimations(0)
+                dialogWindow?.setDimAmount(0.65f)
+            }
+
+            Surface(
+                color = Color(0xFF131722),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, SurfaceBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 20.dp)
+                ) {
+                    Text(
+                        text = "Preferred Audio Language",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                    ) {
+                        items(audioLanguageOptions.size) { index ->
+                            val option = audioLanguageOptions[index]
+                            val selected = option.equals(currentAudioDisplay, ignoreCase = true)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        showAudioLanguageDialog = false
+                                        coroutineScope.launch {
+                                            PlaybackTrackPreferences.setPreferredAudioLanguage(context, option)
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = {
+                                        showAudioLanguageDialog = false
+                                        coroutineScope.launch {
+                                            PlaybackTrackPreferences.setPreferredAudioLanguage(context, option)
+                                        }
+                                    },
+                                    colors = RadioButtonDefaults.colors(
+                                        selectedColor = AccentBlue,
+                                        unselectedColor = TextSecondary
+                                    )
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = option,
+                                    color = if (selected) Color.White else TextSecondary,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = { showAudioLanguageDialog = false }) {
+                            Text("Cancel", color = TextSecondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Default Subtitle State Picker Dialog (single-pass deterministic layout, zero window-animation flicker)
+    if (showDefaultSubtitleDialog) {
+        val subtitleModes = listOf(
+            "Off" to "Keep subtitles disabled unless enabled in player",
+            "English" to "Automatically select English subtitle tracks",
+            "Auto-Detect" to "Enable the first available default subtitle track"
+        )
+
+        BasicAlertDialog(
+            onDismissRequest = { showDefaultSubtitleDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 400.dp)
+        ) {
+            val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+            SideEffect {
+                dialogWindow?.setWindowAnimations(0)
+                dialogWindow?.setDimAmount(0.65f)
+            }
+
+            Surface(
+                color = Color(0xFF131722),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, SurfaceBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 20.dp)
+                ) {
+                    Text(
+                        text = "Default Subtitles",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        subtitleModes.forEach { (mode, description) ->
+                            val selected = mode.equals(defaultSubtitleMode, ignoreCase = true)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        showDefaultSubtitleDialog = false
+                                        coroutineScope.launch {
+                                            PlaybackTrackPreferences.setDefaultSubtitleState(context, mode)
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = {
+                                        showDefaultSubtitleDialog = false
+                                        coroutineScope.launch {
+                                            PlaybackTrackPreferences.setDefaultSubtitleState(context, mode)
+                                        }
+                                    },
+                                    colors = RadioButtonDefaults.colors(
+                                        selectedColor = AccentBlue,
+                                        unselectedColor = TextSecondary
+                                    )
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = mode,
+                                        color = if (selected) Color.White else TextSecondary,
+                                        fontSize = 14.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                    Text(
+                                        text = description,
+                                        color = TextSecondary,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = { showDefaultSubtitleDialog = false }) {
+                            Text("Cancel", color = TextSecondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reset Playback Defaults Confirmation Dialog (anti-flicker single-pass Surface)
+    if (showResetDefaultsDialog) {
+        BasicAlertDialog(
+            onDismissRequest = { showResetDefaultsDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 400.dp)
+        ) {
+            val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+            SideEffect {
+                dialogWindow?.setWindowAnimations(0)
+                dialogWindow?.setDimAmount(0.65f)
+            }
+            Surface(
+                color = Color(0xFF131722),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, SurfaceBorder)
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = "Reset Playback Defaults?",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Restore seek step, buffer depth, playback speed, countdown, subtitles, color boost, and language grouping back to defaults.",
+                        color = TextSecondary,
+                        fontSize = 14.sp
+                    )
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = { showResetDefaultsDialog = false }) {
+                            Text("Cancel", color = TextSecondary)
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        TextButton(
+                            onClick = {
+                                showResetDefaultsDialog = false
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    AppSettingsPreferences.resetToDefaults(context)
+                                    PlaybackTrackPreferences.resetTrackPreferences(context)
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(
+                                            context,
+                                            "Playback defaults restored",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("Reset", color = AccentBlue, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Preferred Audio Language Picker Bottom Sheet (lazy-guarded)
+    if (showAudioLangSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showAudioLangSheet = false },
+            sheetState = sheetState,
+            containerColor = SurfaceDefault,
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp)
+            ) {
+                Text(
+                    text = "Preferred Audio Language",
+                    color = TextPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Default audio stream preference when starting playback",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                AppSettingsState.ALLOWED_AUDIO_LANGUAGES.forEach { (code, label) ->
+                    val isSelected = appSettings.preferredAudioLanguage == code
+                    Surface(
+                        onClick = {
+                            showAudioLangSheet = false
+                            coroutineScope.launch(Dispatchers.IO) {
+                                AppSettingsPreferences.setPreferredAudioLanguage(context, code)
+                                val stickyName = if (code == AppSettingsState.AUDIO_AUTO) "Original" else label
+                                PlaybackTrackPreferences.setPreferredAudioLanguage(context, stickyName)
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isSelected) Color(0x1F3877EE) else SurfaceElevated,
+                        border = BorderStroke(
+                            0.5.dp,
+                            if (isSelected) AccentBlue else SurfaceBorder
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (isSelected) Color.White else TextSecondary,
+                                fontSize = 14.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Selected",
+                                    tint = AccentBlue,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = CanvasDeep,
@@ -342,7 +712,7 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues),
-            contentPadding = PaddingValues(top = 8.dp, bottom = 48.dp)
+            contentPadding = PaddingValues(top = 8.dp, bottom = 110.dp)
         ) {
             // ========================================================
             // 1. ACCOUNT & GOOGLE DRIVE SECTION
@@ -498,10 +868,10 @@ fun SettingsScreen(
 
                         SettingsRowDivider()
 
-                        // TV Series Directory
+                        // Series Directory
                         SettingsRow(
                             icon = Icons.Rounded.Tv,
-                            title = "TV Series Directory",
+                            title = "Series Directory",
                             subtitle = seriesSubtitle,
                             onClick = {
                                 coroutineScope.launch {
@@ -530,26 +900,127 @@ fun SettingsScreen(
             }
 
             // ========================================================
-            // 2. PLAYBACK & TRACK DEFAULTS SECTION
+            // 2. PLAYBACK & CONTROLS SECTION
             // ========================================================
             item {
-                SettingsCategoryHeader("Playback & Track Defaults")
+                SettingsCategoryHeader("Playback & Controls")
             }
 
             item {
-                val audioLangDisplay = if (trackPrefs.preferredAudioLang.isNotBlank()) {
-                    trackPrefs.preferredAudioLang.uppercase()
-                } else {
-                    "Default / Stream 0"
-                }
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceDefault),
+                    border = BorderStroke(0.5.dp, SurfaceBorder)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Seek Step (5s | 10s | 30s)
+                        SettingsPillRowBlock(
+                            icon = Icons.Rounded.Forward10,
+                            title = "Seek Step",
+                            subtitle = "Double-tap and skip interval",
+                            options = AppSettingsState.ALLOWED_SEEK_STEPS.map { "${it}s" to it },
+                            selectedValue = appSettings.seekStepSeconds,
+                            onSelect = { sec ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    AppSettingsPreferences.setSeekStepSeconds(context, sec)
+                                }
+                            }
+                        )
 
-                val subtitleLangDisplay = if (!trackPrefs.subtitlesEnabled) {
-                    "Disabled / Off"
-                } else if (trackPrefs.preferredSubtitleLang.isNotBlank()) {
-                    "${trackPrefs.preferredSubtitleLang.uppercase()} (Enabled)"
-                } else {
-                    "Auto / Stream 0"
+                        SettingsCardDivider()
+
+                        // Default Playback Speed (0.75x .. 2.0x)
+                        SettingsPillRowBlock(
+                            icon = Icons.Rounded.Speed,
+                            title = "Default Playback Speed",
+                            subtitle = "Initial playback rate for movies and episodes",
+                            options = AppSettingsState.ALLOWED_SPEEDS.map { spd ->
+                                val label = if (spd == 1.0f) "1.0x" else "${spd}x"
+                                label to spd
+                            },
+                            selectedValue = appSettings.defaultSpeed,
+                            onSelect = { speed ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    AppSettingsPreferences.setDefaultSpeed(context, speed)
+                                }
+                            }
+                        )
+
+                        SettingsCardDivider()
+
+                        // Resume Playback
+                        SettingsSwitchRow(
+                            icon = Icons.Rounded.History,
+                            title = "Resume Playback",
+                            subtitle = "Continue movies and episodes from where you stopped",
+                            checked = appSettings.resumePlayback,
+                            onCheckedChange = { enabled ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    AppSettingsPreferences.setResumePlayback(context, enabled)
+                                }
+                            }
+                        )
+
+                        SettingsCardDivider()
+
+                        // Auto-Play Next Episode
+                        SettingsSwitchRow(
+                            icon = Icons.Rounded.SkipNext,
+                            title = "Auto-Play Next Episode",
+                            subtitle = "Automatically start the next episode after credits",
+                            checked = appSettings.autoPlayNextEpisode,
+                            onCheckedChange = { enabled ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    AppSettingsPreferences.setAutoPlayNextEpisode(context, enabled)
+                                }
+                            }
+                        )
+
+                        // Next Episode Countdown (Animated)
+                        AnimatedVisibility(visible = appSettings.autoPlayNextEpisode) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                SettingsCardDivider()
+                                SettingsPillRowBlock(
+                                    icon = Icons.Rounded.Timer,
+                                    title = "Next Episode Countdown",
+                                    subtitle = "Delay before loading the next episode",
+                                    options = AppSettingsState.ALLOWED_COUNTDOWNS_SEC.map { "${it}s" to it },
+                                    selectedValue = appSettings.nextEpisodeCountdownSeconds,
+                                    onSelect = { sec ->
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            AppSettingsPreferences.setNextEpisodeCountdownSeconds(context, sec)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+
+                        SettingsCardDivider()
+
+                        // Hardware Acceleration Toggle (existing)
+                        SettingsSwitchRow(
+                            icon = Icons.Rounded.PlayCircle,
+                            title = "Hardware Acceleration",
+                            subtitle = "MediaCodec 4K/60fps direct pipeline",
+                            checked = uiState.isHardwareAccelerationEnabled,
+                            onCheckedChange = { viewModel.setHardwareAcceleration(it) }
+                        )
+                    }
                 }
+            }
+
+            // ========================================================
+            // 2B. STREAMING, AUDIO & SUBTITLES SECTION
+            // ========================================================
+            item {
+                SettingsCategoryHeader("Streaming, Audio & Subtitles")
+            }
+
+            item {
+                val audioLangDisplay = AppSettingsPreferences.formatAudioLanguageDisplay(appSettings.preferredAudioLanguage)
 
                 Card(
                     modifier = Modifier
@@ -557,94 +1028,127 @@ fun SettingsScreen(
                         .padding(horizontal = 16.dp),
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = SurfaceDefault),
-                    border = BorderStroke(1.dp, SurfaceBorder)
+                    border = BorderStroke(0.5.dp, SurfaceBorder)
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        // Hardware Acceleration Toggle
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(SurfaceElevated),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayCircle,
-                                    contentDescription = null,
-                                    tint = AccentBlue,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                        // Buffer Depth (Low 1.5s | Balanced 3.0s | High 5.0s)
+                        SettingsPillRowBlock(
+                            icon = Icons.Rounded.NetworkCheck,
+                            title = "Buffer Depth",
+                            subtitle = "Higher buffer improves stability on slower mobile networks",
+                            options = listOf(
+                                "Low 1.5s" to 1500,
+                                "Balanced 3.0s" to 3000,
+                                "High 5.0s" to 5000
+                            ),
+                            selectedValue = appSettings.bufferDepthMs,
+                            onSelect = { depthMs ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    AppSettingsPreferences.setBufferDepthMs(context, depthMs)
+                                }
                             }
+                        )
 
-                            Spacer(modifier = Modifier.width(14.dp))
+                        SettingsCardDivider()
 
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Hardware Acceleration",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = Color.White
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = "MediaCodec 4K/60fps direct pipeline",
-                                    fontSize = 12.sp,
-                                    color = TextSecondary
-                                )
+                        // Default Subtitles (Auto | Always On | Off)
+                        SettingsPillRowBlock(
+                            icon = Icons.Rounded.Subtitles,
+                            title = "Default Subtitles",
+                            subtitle = "Initial caption behavior across movies and series",
+                            options = listOf(
+                                "Auto" to AppSettingsState.SUBTITLE_AUTO,
+                                "Always On" to AppSettingsState.SUBTITLE_ON,
+                                "Off" to AppSettingsState.SUBTITLE_OFF
+                            ),
+                            selectedValue = appSettings.defaultSubtitleState,
+                            onSelect = { subState ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    AppSettingsPreferences.setDefaultSubtitleState(context, subState)
+                                    val mappedSticky = when (subState) {
+                                        AppSettingsState.SUBTITLE_OFF -> "Off"
+                                        AppSettingsState.SUBTITLE_ON -> "English"
+                                        else -> "Auto-Detect"
+                                    }
+                                    PlaybackTrackPreferences.setDefaultSubtitleState(context, mappedSticky)
+                                }
                             }
+                        )
 
-                            Switch(
-                                checked = uiState.isHardwareAccelerationEnabled,
-                                onCheckedChange = { viewModel.setHardwareAcceleration(it) },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color.White,
-                                    checkedTrackColor = AccentBlue,
-                                    uncheckedThumbColor = Color(0xFF94A3B8),
-                                    uncheckedTrackColor = SurfaceElevated
-                                )
-                            )
-                        }
+                        SettingsCardDivider()
 
-                        SettingsRowDivider()
-
-                        // Sticky Audio Track Preference Display
+                        // Preferred Audio Language Row -> ModalBottomSheet Picker
                         SettingsRow(
                             icon = Icons.Rounded.Audiotrack,
                             title = "Preferred Audio Language",
-                            subtitle = "Sticky: $audioLangDisplay",
+                            subtitle = "Active preference: $audioLangDisplay",
                             trailingText = audioLangDisplay,
-                            onClick = {
-                                Toast.makeText(context, "Select track in player to change sticky preference", Toast.LENGTH_SHORT).show()
-                            }
+                            onClick = { showAudioLangSheet = true }
                         )
 
-                        SettingsRowDivider()
+                        SettingsCardDivider()
 
-                        // Sticky Subtitle Track Preference Display
-                        SettingsRow(
-                            icon = Icons.Rounded.Subtitles,
-                            title = "Preferred Subtitle Language",
-                            subtitle = "Sticky: $subtitleLangDisplay",
-                            trailingText = if (trackPrefs.subtitlesEnabled) trackPrefs.preferredSubtitleLang.uppercase().ifBlank { "ON" } else "OFF",
-                            onClick = {
-                                Toast.makeText(context, "Select subtitle in player to change sticky preference", Toast.LENGTH_SHORT).show()
-                            }
-                        )
-
-                        SettingsRowDivider()
-
-                        // Reset Track Defaults
+                        // Reset Sticky Track Defaults (existing)
                         SettingsRow(
                             icon = Icons.Rounded.RestartAlt,
                             title = "Reset Sticky Track Defaults",
                             subtitle = "Clear persisted language tokens and re-enable auto-selection",
                             onClick = { showResetTracksDialog = true }
+                        )
+                    }
+                }
+            }
+
+            // ========================================================
+            // 2C. VISUAL & LIBRARY SECTION
+            // ========================================================
+            item {
+                SettingsCategoryHeader("Visual & Library")
+            }
+
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceDefault),
+                    border = BorderStroke(0.5.dp, SurfaceBorder)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SettingsSwitchRow(
+                            icon = Icons.Rounded.ColorLens,
+                            title = "Cinema Color Enhancement",
+                            subtitle = "Subtle contrast and warmth boost during video playback",
+                            checked = appSettings.cinemaColorEnhancement,
+                            onCheckedChange = { enabled ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    AppSettingsPreferences.setCinemaColorEnhancement(context, enabled)
+                                }
+                            }
+                        )
+
+                        SettingsCardDivider()
+
+                        SettingsSwitchRow(
+                            icon = Icons.Rounded.Language,
+                            title = "Group Movies by Language",
+                            subtitle = "Separate Bollywood, Tollywood, Hollywood, and regional folders on Home",
+                            checked = appSettings.groupMoviesByLanguage,
+                            onCheckedChange = { enabled ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    AppSettingsPreferences.setGroupMoviesByLanguage(context, enabled)
+                                }
+                            }
+                        )
+
+                        SettingsCardDivider()
+
+                        SettingsRow(
+                            icon = Icons.Rounded.Restore,
+                            title = "Reset Playback Defaults",
+                            subtitle = "Restore all playback, streaming, and visual settings to defaults",
+                            onClick = { showResetDefaultsDialog = true }
                         )
                     }
                 }
@@ -806,8 +1310,8 @@ fun SettingsScreen(
                         // Connection Probe Status
                         SettingsRow(
                             icon = if (isOnline) Icons.Rounded.Wifi else Icons.Rounded.WifiOff,
-                            title = "Dual-Socket DNS Reachability",
-                            subtitle = if (isOnline) "8.8.8.8:53 & 1.1.1.1:53 active" else "Probes timed out (Offline)",
+                            title = "HTTPS 204 & OS Network Validation",
+                            subtitle = if (isOnline) "OS validated transport + HTTPS 204 probe active" else "OS validation offline / HTTPS 204 probe timed out",
                             trailingContent = {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -894,6 +1398,73 @@ fun SettingsScreen(
                             subtitle = "View feature highlights & release notes",
                             onClick = {
                                 showReleaseNotesDialog = true
+                            }
+                        )
+
+                        SettingsRowDivider()
+
+                        // Export Diagnostics Log
+                        val diagSizeLabel = if (diagnosticsSizeBytes <= 0L) {
+                            "0 KB"
+                        } else if (diagnosticsSizeBytes < 1024L * 1024L) {
+                            "${maxOf(1L, diagnosticsSizeBytes / 1024L)} KB"
+                        } else {
+                            String.format(Locale.US, "%.1f MB", diagnosticsSizeBytes / (1024f * 1024f))
+                        }
+                        SettingsRow(
+                            icon = Icons.Rounded.BugReport,
+                            title = "Export Diagnostics Log",
+                            subtitle = "Redacted log • $diagSizeLabel • Tokens, emails, and secrets are scrubbed before sharing",
+                            trailingContent = if (isExportingDiagnostics) {
+                                {
+                                    CircularProgressIndicator(
+                                        color = AccentBlue,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                if (!isExportingDiagnostics) {
+                                    coroutineScope.launch {
+                                        isExportingDiagnostics = true
+                                        try {
+                                            val exportedFile = ClotubeDiagnosticsLogger.exportRedactedLogFile(context)
+                                            diagnosticsSizeBytes = withContext(Dispatchers.IO) {
+                                                ClotubeDiagnosticsLogger.getLogSizeBytes(context)
+                                            }
+                                            ClotubeDiagnosticsLogger.shareDiagnostics(context, exportedFile)
+                                        } catch (e: Exception) {
+                                            Toast.makeText(
+                                                context,
+                                                "Failed to export diagnostics: ${e.localizedMessage ?: "Error"}",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        } finally {
+                                            isExportingDiagnostics = false
+                                        }
+                                    }
+                                }
+                            }
+                        )
+
+                        SettingsRowDivider()
+
+                        // Clear Diagnostics Log
+                        SettingsRow(
+                            icon = Icons.Rounded.DeleteOutline,
+                            title = "Clear Diagnostics Log",
+                            subtitle = "Clear cached crash logs and runtime diagnostics buffer",
+                            onClick = {
+                                coroutineScope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        ClotubeDiagnosticsLogger.clearLogs(context)
+                                    }
+                                    diagnosticsSizeBytes = 0L
+                                    Toast.makeText(context, "Diagnostics log cleared", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         )
 
@@ -1068,6 +1639,11 @@ private fun SettingsRow(
  */
 @Composable
 private fun SettingsRowDivider() {
+    SettingsCardDivider()
+}
+
+@Composable
+private fun SettingsCardDivider() {
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1075,6 +1651,145 @@ private fun SettingsRowDivider() {
             .height(0.5.dp)
             .background(Color(0x0FFFFFFF))
     )
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(SurfaceElevated),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = AccentBlue,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.width(14.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                fontSize = 12.sp,
+                color = TextSecondary
+            )
+        }
+
+        Spacer(modifier = Modifier.width(8.dp))
+
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = AccentBlue,
+                uncheckedThumbColor = Color(0xFF94A3B8),
+                uncheckedTrackColor = SurfaceElevated
+            )
+        )
+    }
+}
+
+@Composable
+private fun <T> SettingsPillRowBlock(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    options: List<Pair<String, T>>,
+    selectedValue: T,
+    onSelect: (T) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SurfaceElevated),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = AccentBlue,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    fontSize = 12.sp,
+                    color = TextSecondary
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            options.forEach { (label, value) ->
+                val isSelected = value == selectedValue
+                Surface(
+                    onClick = { onSelect(value) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSelected) AccentBlue else SurfaceElevated,
+                    border = if (isSelected) null else BorderStroke(0.5.dp, SurfaceBorder),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = label,
+                        color = if (isSelected) Color.White else TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
+                    )
+                }
+            }
+        }
+    }
 }
 
 /**

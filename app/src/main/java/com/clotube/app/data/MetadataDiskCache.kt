@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.annotation.Keep
 import androidx.compose.runtime.Immutable
+import com.clotube.app.data.metadata.OnlineMetadataResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -82,64 +83,172 @@ data class CachedMetadataRecord(
 
 /**
  * Thread-safe persistent disk cache for resolved media artwork and metadata.
- * Serializes snapshots to `context.cacheDir/clotube_metadata_cache.json` using atomic
- * file writes and a 7-day TTL so cold boots never re-query external APIs.
+ * Serializes snapshots per profile to `files/profiles/<sanitized_email>/cache/clotube_metadata_cache.json`
+ * using atomic file writes and a 7-day TTL so cold boots never re-query external APIs.
  */
 object MetadataDiskCache {
 
     private const val TAG = "MetadataDiskCache"
     private const val FILE_NAME = "clotube_metadata_cache.json"
+    private const val LEGACY_MOVIE_FILE_NAME = "movie_metadata_cache.json"
     private const val TTL_MILLIS = 7L * 24 * 60 * 60 * 1000L // 7 days
+    private const val EMPTY_TRAILER_TTL_MILLIS = 5L * 60 * 1000L // 5 minutes for trailer-less entries
 
     private val mutex = Mutex()
     private val memoryMap = ConcurrentHashMap<String, CachedMetadataRecord>()
+    private val richDetailMap = ConcurrentHashMap<String, OnlineMetadataResolver.RichTitleDetail>()
     private val diskScope = CoroutineScope(Dispatchers.IO)
     private var pendingFlushJob: Job? = null
 
     @Volatile
     private var isLoaded = false
 
-    private fun getCacheFile(context: Context): File = File(context.cacheDir, FILE_NAME)
+    @Volatile
+    private var loadedProfileKey: String? = null
 
-    /**
-     * Loads persisted records from disk into memory.
-     */
-    suspend fun ensureLoaded(context: Context) = withContext(Dispatchers.IO) {
-        if (isLoaded) return@withContext
+    private fun resolveActiveProfile(context: Context): Pair<String?, String> {
+        val appCtx = context.applicationContext
+        ProfileManager.ensureLoadedSync(appCtx)
+        val email = ProfileManager.activeProfileEmail.value
+        return email to ProfileManager.sanitizeEmail(email)
+    }
 
-        mutex.withLock {
-            if (isLoaded) return@withLock
-            val cacheFiles = listOf(getCacheFile(context), File(context.cacheDir, "movie_metadata_cache.json"))
-            for (file in cacheFiles) {
-                if (file.exists() && file.length() > 0) {
-                    try {
-                        val raw = file.readText(Charsets.UTF_8)
-                        val json = JSONObject(raw)
-                        val entriesObj = json.optJSONObject("entries")
-                        if (entriesObj != null) {
-                            val now = System.currentTimeMillis()
-                            val keys = entriesObj.keys()
-                            var count = 0
-                            while (keys.hasNext()) {
-                                val key = keys.next()
-                                val itemObj = entriesObj.optJSONObject(key) ?: continue
-                                val record = CachedMetadataRecord.fromJsonObject(itemObj) ?: continue
-                                if (record.cacheKey.startsWith("movie") && record.posterUrl.isBlank()) continue
-                                // Exclude expired records
-                                if (now - record.cachedAt < TTL_MILLIS) {
-                                    memoryMap[record.cacheKey] = record
-                                    count++
-                                }
-                            }
-                            Log.d(TAG, "Loaded $count valid metadata records from ${file.name}")
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed reading metadata cache from ${file.name}: ${e.message}")
+    private fun getCacheFile(context: Context, email: String? = null): File {
+        val appCtx = context.applicationContext
+        val resolvedEmail = if (email != null) {
+            email
+        } else {
+            ProfileManager.ensureLoadedSync(appCtx)
+            ProfileManager.activeProfileEmail.value
+        }
+        val cacheDir = File(ProfileManager.getProfileDir(appCtx, resolvedEmail), "cache")
+        if (!cacheDir.exists()) {
+            cacheDir.mkdirs()
+        }
+        return File(cacheDir, FILE_NAME)
+    }
+
+    private fun migrateLegacyGlobalCacheIfNeeded(
+        appCtx: Context,
+        profileKey: String,
+        targetFile: File
+    ) {
+        if (profileKey == "default") return
+        val legacyMain = File(appCtx.cacheDir, FILE_NAME)
+        val legacyMainTmp = File(appCtx.cacheDir, "$FILE_NAME.tmp")
+        val legacyMovie = File(appCtx.cacheDir, LEGACY_MOVIE_FILE_NAME)
+        if (!legacyMain.exists() && !legacyMainTmp.exists() && !legacyMovie.exists()) return
+
+        try {
+            if (!targetFile.exists()) {
+                targetFile.parentFile?.mkdirs()
+                val source = when {
+                    legacyMain.exists() && legacyMain.length() > 0L -> legacyMain
+                    legacyMovie.exists() && legacyMovie.length() > 0L -> legacyMovie
+                    else -> null
+                }
+                if (source != null) {
+                    val tmpTarget = File(targetFile.parentFile, "$FILE_NAME.migrate.tmp")
+                    source.copyTo(tmpTarget, overwrite = true)
+                    if (!tmpTarget.renameTo(targetFile)) {
+                        tmpTarget.copyTo(targetFile, overwrite = true)
+                        tmpTarget.delete()
                     }
+                    Log.d(TAG, "Migrated legacy global metadata cache (${source.name}) to profile $profileKey")
                 }
             }
+            if (legacyMain.exists()) legacyMain.delete()
+            if (legacyMainTmp.exists()) legacyMainTmp.delete()
+            if (legacyMovie.exists()) legacyMovie.delete()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed migrating legacy metadata cache: ${e.message}")
+        }
+    }
+
+    /**
+     * Loads persisted records from disk into memory for the active profile.
+     */
+    suspend fun ensureLoaded(context: Context) = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        val (_, initialKey) = resolveActiveProfile(appCtx)
+        if (isLoaded && loadedProfileKey == initialKey) return@withContext
+
+        mutex.withLock {
+            val (currentEmail, currentProfileKey) = resolveActiveProfile(appCtx)
+            if (isLoaded && loadedProfileKey == currentProfileKey) return@withLock
+
+            if (loadedProfileKey != currentProfileKey) {
+                isLoaded = false
+                memoryMap.clear()
+                richDetailMap.clear()
+            }
+
+            val targetFile = getCacheFile(appCtx, currentEmail)
+            migrateLegacyGlobalCacheIfNeeded(appCtx, currentProfileKey, targetFile)
+
+            if (targetFile.exists() && targetFile.length() > 0L) {
+                try {
+                    val raw = targetFile.readText(Charsets.UTF_8)
+                    val json = JSONObject(raw)
+                    val now = System.currentTimeMillis()
+                    val entriesObj = json.optJSONObject("entries")
+                    if (entriesObj != null) {
+                        val keys = entriesObj.keys()
+                        var count = 0
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            val itemObj = entriesObj.optJSONObject(key) ?: continue
+                            val record = CachedMetadataRecord.fromJsonObject(itemObj) ?: continue
+                            if (record.cacheKey.startsWith("movie") && record.posterUrl.isBlank()) continue
+                            // Exclude expired records
+                            if (now - record.cachedAt < TTL_MILLIS) {
+                                memoryMap[record.cacheKey] = record
+                                count++
+                            }
+                        }
+                        Log.d(TAG, "Loaded $count valid metadata records for profile=$currentProfileKey")
+                    }
+                    val richObj = json.optJSONObject("richDetails")
+                    if (richObj != null) {
+                        val rKeys = richObj.keys()
+                        var richCount = 0
+                        while (rKeys.hasNext()) {
+                            val rKey = rKeys.next()
+                            val detailObj = richObj.optJSONObject(rKey) ?: continue
+                            val detail = OnlineMetadataResolver.RichTitleDetail.fromJsonObject(detailObj) ?: continue
+                            val maxAge = if (detail.trailers.isEmpty()) EMPTY_TRAILER_TTL_MILLIS else TTL_MILLIS
+                            if (now - detail.fetchedAtMs < maxAge) {
+                                richDetailMap[rKey.trim().lowercase()] = detail
+                                richCount++
+                            }
+                        }
+                        Log.d(TAG, "Loaded $richCount rich title details for profile=$currentProfileKey")
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed reading metadata cache from ${targetFile.name}: ${e.message}")
+                }
+            }
+            loadedProfileKey = currentProfileKey
             isLoaded = true
         }
+    }
+
+    /**
+     * Cancels any pending flush, clears in-memory records, resets load state,
+     * and reloads metadata cache from the newly active profile's partition.
+     */
+    suspend fun reloadForActiveProfile(context: Context) {
+        synchronized(this@MetadataDiskCache) {
+            pendingFlushJob?.cancel()
+            pendingFlushJob = null
+        }
+        mutex.withLock {
+            memoryMap.clear()
+            richDetailMap.clear()
+            loadedProfileKey = null
+            isLoaded = false
+        }
+        ensureLoaded(context)
     }
 
     /**
@@ -173,6 +282,81 @@ object MetadataDiskCache {
         scheduleDebouncedFlush(context)
     }
 
+    /**
+     * Retrieves a cached RichTitleDetail snapshot if present and within the 7-day TTL.
+     */
+    suspend fun getRichTitleDetail(
+        context: Context,
+        key: String
+    ): OnlineMetadataResolver.RichTitleDetail? {
+        ensureLoaded(context)
+        val cleanKey = key.trim().lowercase()
+        if (cleanKey.isBlank()) return null
+        val detail = richDetailMap[cleanKey] ?: return null
+        val maxAge = if (detail.trailers.isEmpty()) EMPTY_TRAILER_TTL_MILLIS else TTL_MILLIS
+        if (System.currentTimeMillis() - detail.fetchedAtMs >= maxAge) {
+            richDetailMap.remove(cleanKey)
+            return null
+        }
+        return detail
+    }
+
+    /**
+     * Persists a sanitized RichTitleDetail snapshot for the active profile and schedules disk flush.
+     */
+    suspend fun putRichTitleDetail(
+        context: Context,
+        key: String,
+        detail: OnlineMetadataResolver.RichTitleDetail
+    ) {
+        ensureLoaded(context)
+        val cleanKey = key.trim().lowercase()
+        if (cleanKey.isBlank()) return
+        val safePoster = detail.posterUrl.takeUnless { OnlineMetadataResolver.isDriveVideoFrameUrl(it) }.orEmpty()
+        val safeBackdrop = detail.backdropUrl.takeUnless { OnlineMetadataResolver.isDriveVideoFrameUrl(it) }.orEmpty()
+        val sanitized = detail.copy(
+            posterUrl = safePoster,
+            backdropUrl = safeBackdrop
+        )
+        richDetailMap[cleanKey] = sanitized
+        scheduleDebouncedFlush(context)
+    }
+
+    /**
+     * Returns a non-blocking snapshot map of normalizedTitle -> actor/director names
+     * from cached RichTitleDetail entries already in memory so search queries match cast in O(1).
+     */
+    fun getCachedCastMap(context: Context): Map<String, List<String>> {
+        val now = System.currentTimeMillis()
+        val result = HashMap<String, List<String>>(richDetailMap.size * 2)
+        for ((_, detail) in richDetailMap) {
+            if (now - detail.fetchedAtMs >= TTL_MILLIS) continue
+            val names = LinkedHashSet<String>()
+            for (member in detail.cast) {
+                val n = member.name.trim()
+                if (n.isNotBlank()) names.add(n)
+            }
+            if (detail.directorOrCreator.isNotBlank()) {
+                detail.directorOrCreator
+                    .split(',', '&', '/')
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .forEach { names.add(it) }
+            }
+            if (names.isEmpty()) continue
+            val nameList = names.toList()
+            val normPrimary = WatchlistManager.normalizeTitle(detail.title)
+            if (normPrimary.isNotBlank()) {
+                result[normPrimary] = nameList
+            }
+            val normOriginal = WatchlistManager.normalizeTitle(detail.originalTitle)
+            if (normOriginal.isNotBlank() && normOriginal != normPrimary) {
+                result[normOriginal] = nameList
+            }
+        }
+        return result
+    }
+
     private fun scheduleDebouncedFlush(context: Context) {
         synchronized(this) {
             pendingFlushJob?.cancel()
@@ -195,24 +379,43 @@ object MetadataDiskCache {
     }
 
     private suspend fun flushToDisk(context: Context) = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
         mutex.withLock {
             try {
+                val (currentEmail, currentProfileKey) = resolveActiveProfile(appCtx)
+                val targetFile = getCacheFile(appCtx, currentEmail)
+                val parent = targetFile.parentFile
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs()
+                }
+
                 val root = JSONObject()
-                root.put("version", 1)
+                root.put("version", 2)
                 val entriesObj = JSONObject()
                 for ((k, v) in memoryMap) {
                     entriesObj.put(k, v.toJsonObject())
                 }
                 root.put("entries", entriesObj)
+                val richObj = JSONObject()
+                for ((k, v) in richDetailMap) {
+                    richObj.put(k, v.toJsonObject())
+                }
+                root.put("richDetails", richObj)
 
-                val targetFile = getCacheFile(context)
-                val tempFile = File(context.cacheDir, "$FILE_NAME.tmp")
+                val tempFile = File(parent, "$FILE_NAME.tmp")
                 tempFile.writeText(root.toString(), Charsets.UTF_8)
                 if (tempFile.exists()) {
-                    if (targetFile.exists()) targetFile.delete()
-                    tempFile.renameTo(targetFile)
+                    if (!tempFile.renameTo(targetFile)) {
+                        if (targetFile.exists()) targetFile.delete()
+                        if (!tempFile.renameTo(targetFile)) {
+                            targetFile.writeText(root.toString(), Charsets.UTF_8)
+                            tempFile.delete()
+                        }
+                    }
                 }
-                Log.d(TAG, "Flushed ${memoryMap.size} metadata records to disk (${targetFile.length()} bytes)")
+                loadedProfileKey = currentProfileKey
+                isLoaded = true
+                Log.d(TAG, "Flushed ${memoryMap.size} metadata records to disk for profile=$currentProfileKey (${targetFile.length()} bytes)")
             } catch (e: Exception) {
                 Log.e(TAG, "Error flushing metadata cache: ${e.message}", e)
             }
@@ -220,24 +423,40 @@ object MetadataDiskCache {
     }
 
     /**
-     * Wipes all cached records from memory and deletes the disk cache file.
+     * Wipes all cached records from memory and deletes the active profile's disk cache file
+     * as well as any leftover legacy global cache files.
      */
     suspend fun clearAll(context: Context) = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        synchronized(this@MetadataDiskCache) {
+            pendingFlushJob?.cancel()
+            pendingFlushJob = null
+        }
         mutex.withLock {
             memoryMap.clear()
-            val file = getCacheFile(context)
+            richDetailMap.clear()
+            loadedProfileKey = null
+            isLoaded = false
+            val file = getCacheFile(appCtx)
             if (file.exists()) file.delete()
-            val tmp = File(context.cacheDir, "$FILE_NAME.tmp")
+            val tmp = File(file.parentFile, "$FILE_NAME.tmp")
             if (tmp.exists()) tmp.delete()
+
+            val legacyMain = File(appCtx.cacheDir, FILE_NAME)
+            if (legacyMain.exists()) legacyMain.delete()
+            val legacyMainTmp = File(appCtx.cacheDir, "$FILE_NAME.tmp")
+            if (legacyMainTmp.exists()) legacyMainTmp.delete()
+            val legacyMovie = File(appCtx.cacheDir, LEGACY_MOVIE_FILE_NAME)
+            if (legacyMovie.exists()) legacyMovie.delete()
             Log.d(TAG, "Cleared all metadata cache entries")
         }
     }
 
     /**
-     * Returns total disk usage in bytes for the metadata cache file.
+     * Returns total disk usage in bytes for the active profile's metadata cache file.
      */
     fun getCacheSizeBytes(context: Context): Long {
-        val file = getCacheFile(context)
+        val file = getCacheFile(context.applicationContext)
         return if (file.exists()) file.length() else 0L
     }
 }

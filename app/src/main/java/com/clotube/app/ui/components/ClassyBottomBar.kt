@@ -27,8 +27,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +54,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clotube.app.util.triggerTabTickHaptic
 import com.clotube.app.viewmodel.NavigationTab
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Tab item model for the floating glassmorphic navigation capsule.
@@ -115,6 +123,20 @@ fun ClassyBottomBar(
     tabs: List<ClassyNavTabItem> = DefaultClassyNavTabs
 ) {
     val view = LocalView.current
+    val coroutineScope = rememberCoroutineScope()
+    var visualTab by remember { mutableStateOf(selectedTab) }
+    var lockUntilElapsedMs by remember { mutableStateOf(0L) }
+    var pendingSwitchJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(selectedTab) {
+        val remaining = lockUntilElapsedMs - android.os.SystemClock.elapsedRealtime()
+        if (remaining > 0L) {
+            delay(remaining)
+        }
+        if (android.os.SystemClock.elapsedRealtime() >= lockUntilElapsedMs) {
+            visualTab = selectedTab
+        }
+    }
 
     Box(
         modifier = modifier
@@ -137,18 +159,29 @@ fun ClassyBottomBar(
             Row(
                 modifier = Modifier
                     .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 tabs.forEach { navItem ->
-                    val isSelected = selectedTab == navItem.tab
+                    val targetTab = navItem.tab
+                    val isSelected = visualTab == targetTab
                     ClassyBottomBarTab(
                         label = navItem.label,
                         icon = navItem.icon,
                         isSelected = isSelected,
                         onClick = {
                             view.triggerTabTickHaptic()
-                            onTabSelected(navItem.tab)
+                            visualTab = targetTab
+                            lockUntilElapsedMs = android.os.SystemClock.elapsedRealtime() + 250L
+                            if (targetTab != selectedTab) {
+                                pendingSwitchJob?.cancel()
+                                pendingSwitchJob = coroutineScope.launch {
+                                    withFrameNanos { }
+                                    onTabSelected(targetTab)
+                                }
+                            } else {
+                                onTabSelected(targetTab)
+                            }
                         }
                     )
                 }
@@ -167,7 +200,21 @@ fun ClassyBottomBar(
     modifier: Modifier = Modifier
 ) {
     val view = LocalView.current
+    val coroutineScope = rememberCoroutineScope()
     val tabs = com.clotube.app.ui.screens.HomeNavigationTab.values()
+    var visualTab by remember { mutableStateOf(selectedTab) }
+    var lockUntilElapsedMs by remember { mutableStateOf(0L) }
+    var pendingSwitchJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(selectedTab) {
+        val remaining = lockUntilElapsedMs - android.os.SystemClock.elapsedRealtime()
+        if (remaining > 0L) {
+            delay(remaining)
+        }
+        if (android.os.SystemClock.elapsedRealtime() >= lockUntilElapsedMs) {
+            visualTab = selectedTab
+        }
+    }
 
     Box(
         modifier = modifier
@@ -190,18 +237,28 @@ fun ClassyBottomBar(
             Row(
                 modifier = Modifier
                     .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 tabs.forEach { tab ->
-                    val isSelected = selectedTab == tab
+                    val isSelected = visualTab == tab
                     ClassyBottomBarTab(
                         label = tab.title,
                         icon = tab.icon,
                         isSelected = isSelected,
                         onClick = {
                             view.triggerTabTickHaptic()
-                            onTabSelected(tab)
+                            visualTab = tab
+                            lockUntilElapsedMs = android.os.SystemClock.elapsedRealtime() + 250L
+                            if (tab != selectedTab) {
+                                pendingSwitchJob?.cancel()
+                                pendingSwitchJob = coroutineScope.launch {
+                                    withFrameNanos { }
+                                    onTabSelected(tab)
+                                }
+                            } else {
+                                onTabSelected(tab)
+                            }
                         }
                     )
                 }
@@ -250,8 +307,8 @@ private fun ClassyBottomBarTab(
     val selectionProgress by animateFloatAsState(
         targetValue = if (isSelected) 1f else 0f,
         animationSpec = spring(
-            dampingRatio = 0.82f,
-            stiffness = 520f
+            dampingRatio = 0.85f,
+            stiffness = 750f
         ),
         label = "tab_selection_progress"
     )
@@ -266,7 +323,7 @@ private fun ClassyBottomBarTab(
         stop = Color.White,
         fraction = selectionProgress.coerceIn(0f, 1f)
     )
-    val horizontalPadding = (14f + 2f * selectionProgress.coerceIn(0f, 1f)).dp
+    val horizontalPadding = (11f + 2f * selectionProgress.coerceIn(0f, 1f)).dp
 
     Box(
         modifier = modifier
@@ -313,7 +370,7 @@ private fun ExpandableTabLabel(
     label: String,
     selectionProgress: Float,
     modifier: Modifier = Modifier,
-    startSpacing: Dp = 8.dp
+    startSpacing: Dp = 7.dp
 ) {
     val density = LocalDensity.current
     val startSpacingPx = with(density) { startSpacing.roundToPx() }
@@ -329,7 +386,9 @@ private fun ExpandableTabLabel(
                 softWrap = false,
                 overflow = TextOverflow.Visible,
                 modifier = Modifier.graphicsLayer {
-                    alpha = ((selectionProgress - 0.15f) / 0.85f).coerceIn(0f, 1f)
+                    // Reveal label text only once pill width is sufficiently expanded so partial
+                    // clipped letters (e.g. "Watchl") never appear mid-animation.
+                    alpha = ((selectionProgress - 0.60f) / 0.40f).coerceIn(0f, 1f)
                 }
             )
         },
@@ -343,8 +402,13 @@ private fun ExpandableTabLabel(
             constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity)
         )
 
+        val progress = selectionProgress.coerceIn(0f, 1f)
         val fullWidth = startSpacingPx + textPlaceable.width
-        val animatedWidth = (fullWidth * selectionProgress.coerceIn(0f, 1f)).toInt()
+        val animatedWidth = if (progress >= 0.98f) {
+            fullWidth
+        } else {
+            (fullWidth * progress).toInt()
+        }
         val height = textPlaceable.height
 
         layout(width = animatedWidth, height = height) {

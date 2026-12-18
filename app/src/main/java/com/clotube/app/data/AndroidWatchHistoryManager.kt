@@ -34,6 +34,8 @@ object AndroidWatchHistoryManager {
     private val archiveDiskLock = Any()
     @Volatile
     private var archiveLoaded = false
+    @Volatile
+    private var loadedArchiveProfileKey: String? = null
 
     private val _stateRevision = MutableStateFlow(0L)
     val stateRevision: StateFlow<Long> = _stateRevision.asStateFlow()
@@ -64,16 +66,66 @@ object AndroidWatchHistoryManager {
         }
     }
 
-    private fun getArchiveFile(context: Context): File {
-        return File(context.applicationContext.filesDir, ARCHIVE_DISK_FILE_NAME)
+    private fun resolveEmail(context: Context, email: String? = null): String? {
+        if (email != null) return email
+        ProfileManager.ensureLoadedSync(context.applicationContext)
+        return ProfileManager.activeProfileEmail.value
+    }
+
+    private fun migrateLegacyRootArchiveIfNeeded(appCtx: Context, targetFile: File) {
+        val legacyFile = File(appCtx.filesDir, ARCHIVE_DISK_FILE_NAME)
+        val legacyTmpFile = File(appCtx.filesDir, "$ARCHIVE_DISK_FILE_NAME.tmp")
+        if (!legacyFile.exists() && !legacyTmpFile.exists()) return
+
+        synchronized(archiveDiskLock) {
+            try {
+                if (legacyFile.exists()) {
+                    if (legacyFile.length() > 0L && !targetFile.exists()) {
+                        targetFile.parentFile?.mkdirs()
+                        val tmpTarget = File(targetFile.parentFile, "$ARCHIVE_DISK_FILE_NAME.migrate.tmp")
+                        legacyFile.copyTo(tmpTarget, overwrite = true)
+                        if (!tmpTarget.renameTo(targetFile)) {
+                            tmpTarget.copyTo(targetFile, overwrite = true)
+                            tmpTarget.delete()
+                        }
+                    }
+                    legacyFile.delete()
+                }
+                if (legacyTmpFile.exists()) {
+                    legacyTmpFile.delete()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed migrating legacy root watch history archive: ${e.message}")
+            }
+        }
+    }
+
+    fun getArchiveFile(context: Context, email: String? = null): File {
+        val appCtx = context.applicationContext
+        val resolvedEmail = resolveEmail(appCtx, email)
+        val profileKey = ProfileManager.sanitizeEmail(resolvedEmail)
+        val targetFile = File(ProfileManager.getProfileDir(appCtx, resolvedEmail), ARCHIVE_DISK_FILE_NAME)
+        if (resolvedEmail != null && profileKey != "default") {
+            migrateLegacyRootArchiveIfNeeded(appCtx, targetFile)
+        }
+        return targetFile
     }
 
     fun ensureArchiveLoaded(context: Context) {
-        if (archiveLoaded) return
+        val appCtx = context.applicationContext
+        val initialKey = ProfileManager.sanitizeEmail(resolveEmail(appCtx))
+        if (archiveLoaded && loadedArchiveProfileKey == initialKey) return
         synchronized(archiveDiskLock) {
-            if (archiveLoaded) return
+            val currentEmail = resolveEmail(appCtx)
+            val currentProfileKey = ProfileManager.sanitizeEmail(currentEmail)
+            if (archiveLoaded && loadedArchiveProfileKey == currentProfileKey) return
+            if (loadedArchiveProfileKey != currentProfileKey) {
+                archivedItems.clear()
+                archivedWatchedIds.clear()
+                archiveLoaded = false
+            }
             try {
-                val file = getArchiveFile(context)
+                val file = getArchiveFile(appCtx, currentEmail)
                 if (file.exists() && file.length() > 0L) {
                     val raw = file.readText(Charsets.UTF_8)
                     val parsed = ArchivePayloadV2.fromJsonString(raw)
@@ -97,15 +149,35 @@ object AndroidWatchHistoryManager {
             } catch (e: Exception) {
                 Log.w(TAG, "Failed loading local watch history archive: ${e.message}")
             } finally {
+                loadedArchiveProfileKey = currentProfileKey
                 archiveLoaded = true
             }
         }
     }
 
+    fun reloadProfileArchive(context: Context) {
+        val appCtx = context.applicationContext
+        synchronized(entriesLock) {
+            volatileEntries.clear()
+            pendingDeletedFromArchiveIds.clear()
+            pendingArchiveSync.set(false)
+            synchronized(archiveDiskLock) {
+                archivedWatchedIds.clear()
+                archivedItems.clear()
+                archiveLoaded = false
+                loadedArchiveProfileKey = null
+            }
+        }
+        ensureArchiveLoaded(appCtx)
+        bumpRevision()
+    }
+
     fun persistArchiveToDisk(context: Context) {
+        val appCtx = context.applicationContext
         synchronized(archiveDiskLock) {
             try {
-                val targetFile = getArchiveFile(context)
+                val currentEmail = resolveEmail(appCtx)
+                val targetFile = getArchiveFile(appCtx, currentEmail)
                 val parent = targetFile.parentFile
                 if (parent != null && !parent.exists()) {
                     parent.mkdirs()
@@ -125,6 +197,7 @@ object AndroidWatchHistoryManager {
                         tempFile.delete()
                     }
                 }
+                loadedArchiveProfileKey = ProfileManager.sanitizeEmail(currentEmail)
                 archiveLoaded = true
             } catch (e: Exception) {
                 Log.e(TAG, "Failed persisting watch history archive to disk: ${e.message}", e)
@@ -501,25 +574,40 @@ object AndroidWatchHistoryManager {
     }
 
     /**
-     * One-time cleanup of all legacy local watch history JSON files and DataStore protobufs
-     * so stale cached history can never resurrect or conflict with Google Drive.
-     * Intentionally preserves cw_hero_snapshot.json and watch_history_archive.json.
+     * Cleans up profile-scoped watch history archive files, legacy watch history JSON files,
+     * and DataStore protobufs so stale cached history can never resurrect or conflict with Google Drive.
+     * Intentionally preserves local_recent_searches.json, clotube_watchlist.json,
+     * cw_hero_snapshot.json, and cw_shelf_snapshot.json.
      */
     fun purgeAllLocalDiskCaches(context: Context) {
         try {
             val appCtx = context.applicationContext
+            val preservedFiles = setOf(
+                "local_recent_searches.json",
+                "clotube_watchlist.json",
+                "cw_hero_snapshot.json",
+                "cw_shelf_snapshot.json"
+            )
+            val targetDeleteFiles = setOf(
+                "clotube_watch_history.json",
+                "clotube_active_sync.json",
+                "clotube_archive.json",
+                "clotube_history.json",
+                ARCHIVE_DISK_FILE_NAME,
+                "$ARCHIVE_DISK_FILE_NAME.tmp"
+            )
+
+            val legacyRootArchive = File(appCtx.filesDir, ARCHIVE_DISK_FILE_NAME)
+            if (legacyRootArchive.exists()) legacyRootArchive.delete()
+            val legacyRootArchiveTmp = File(appCtx.filesDir, "$ARCHIVE_DISK_FILE_NAME.tmp")
+            if (legacyRootArchiveTmp.exists()) legacyRootArchiveTmp.delete()
+
             val profilesDir = File(appCtx.filesDir, "profiles")
             if (profilesDir.exists() && profilesDir.isDirectory) {
                 profilesDir.walkTopDown().forEach { file ->
                     if (file.isFile &&
-                        file.name != "cw_hero_snapshot.json" &&
-                        file.name != ARCHIVE_DISK_FILE_NAME &&
-                        (
-                            file.name == "clotube_watch_history.json" ||
-                            file.name == "clotube_active_sync.json" ||
-                            file.name == "clotube_archive.json" ||
-                            file.name == "clotube_history.json"
-                        )
+                        file.name !in preservedFiles &&
+                        file.name in targetDeleteFiles
                     ) {
                         file.delete()
                     }
@@ -534,7 +622,11 @@ object AndroidWatchHistoryManager {
                     }
                 }
             }
-            Log.i(TAG, "Purged all legacy local watch history disk caches (preserved snapshot & archive)")
+            synchronized(archiveDiskLock) {
+                archiveLoaded = false
+                loadedArchiveProfileKey = null
+            }
+            Log.i(TAG, "Purged profile-scoped archive & legacy local watch history disk caches (preserved searches, watchlist & snapshots)")
         } catch (e: Exception) {
             Log.w(TAG, "Failed purging legacy local history files: ${e.message}")
         }
@@ -636,12 +728,15 @@ object AndroidWatchHistoryManager {
             pendingArchiveSync.set(false)
         }
         if (context != null) {
+            val appCtx = context.applicationContext
             synchronized(archiveDiskLock) {
                 try {
-                    val f = getArchiveFile(context)
+                    val currentEmail = resolveEmail(appCtx)
+                    val f = getArchiveFile(appCtx, currentEmail)
                     val tmp = File(f.parentFile, "$ARCHIVE_DISK_FILE_NAME.tmp")
                     if (tmp.exists()) tmp.delete()
                     if (f.exists()) f.delete()
+                    loadedArchiveProfileKey = ProfileManager.sanitizeEmail(currentEmail)
                 } catch (_: Exception) {}
                 archiveLoaded = true
             }

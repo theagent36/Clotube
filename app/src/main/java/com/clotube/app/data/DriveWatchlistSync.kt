@@ -3,7 +3,9 @@ package com.clotube.app.data
 import android.accounts.Account
 import android.content.Context
 import android.util.Log
-import com.clotube.app.model.WatchlistPayload
+import com.clotube.app.model.WatchlistEntry
+import com.clotube.app.model.WatchlistMediaType
+import com.clotube.app.model.WatchlistStatus
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.api.client.googleapis.extensions.android.gms.auth.GoogleAccountCredential
 import com.google.api.client.googleapis.json.GoogleJsonResponseException
@@ -23,8 +25,13 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -53,6 +60,14 @@ class DriveWatchlistSync(private val context: Context) {
 
     private var pushDebounceJob: Job? = null
 
+    private data class DesktopExtraFields(
+        val imdbId: String = "",
+        val tmdbId: String = "",
+        val deletedAt: Long = 0L
+    )
+
+    private val desktopExtraFieldsByKey = ConcurrentHashMap<String, DesktopExtraFields>()
+
     private data class TargetFileResult(
         val canonicalFileId: String?,
         val parentFolderId: String,
@@ -64,6 +79,7 @@ class DriveWatchlistSync(private val context: Context) {
         cachedHistoryFolderId.set(null)
         lastUploadedHash.set("")
         lastCloudPullTimeMs.set(0L)
+        desktopExtraFieldsByKey.clear()
     }
 
     private suspend fun resolveHistoryFolderId(driveService: Drive): String = withContext(Dispatchers.IO) {
@@ -130,6 +146,169 @@ class DriveWatchlistSync(private val context: Context) {
         )
     }
 
+    private fun normalizeEpochMillis(rawTimestamp: Long): Long {
+        if (rawTimestamp <= 0L) return 0L
+        return if (rawTimestamp < 10_000_000_000L) rawTimestamp * 1000L else rawTimestamp
+    }
+
+    private fun parseRemoteEntryObject(obj: JSONObject, fallbackId: String = ""): WatchlistEntry? {
+        val rawId = obj.optString("id", fallbackId).trim()
+        val rawTitle = obj.optString("title", "").trim()
+        if (rawId.isBlank() && rawTitle.isBlank()) return null
+
+        val effectiveTitle = rawTitle.ifBlank { rawId }
+        val effectiveId = rawId.ifBlank { effectiveTitle }
+        val recomputedNorm = WatchlistManager.normalizeTitle(effectiveTitle).ifBlank { effectiveId }
+
+        val mediaTypeRaw = obj.optString("mediaType", "MOVIE").trim().uppercase(Locale.ROOT)
+        val mediaType = when (mediaTypeRaw) {
+            "SERIES", "TV", "SHOW" -> WatchlistMediaType.SERIES
+            else -> WatchlistMediaType.MOVIE
+        }
+
+        val isDeleted = obj.optBoolean("isDeleted", false)
+        val statusRaw = obj.optString("status", "").trim().uppercase(Locale.ROOT)
+        val status = if (isDeleted) {
+            WatchlistStatus.UNWATCHED
+        } else {
+            when (statusRaw) {
+                "WATCHED" -> WatchlistStatus.WATCHED
+                "REWATCH" -> WatchlistStatus.REWATCH
+                "UNWATCHED" -> WatchlistStatus.UNWATCHED
+                else -> WatchlistStatus.WATCH_LATER
+            }
+        }
+
+        val addedAt = normalizeEpochMillis(obj.optLong("addedAt", 0L))
+        val updatedAtRaw = normalizeEpochMillis(obj.optLong("updatedAt", 0L))
+        val deletedAt = normalizeEpochMillis(obj.optLong("deletedAt", 0L))
+        val effectiveUpdatedAt = if (isDeleted) maxOf(updatedAtRaw, deletedAt) else updatedAtRaw
+
+        val imdbId = obj.optString("imdbId", "").trim()
+        val tmdbId = obj.optString("tmdbId", "").trim()
+        if (imdbId.isNotBlank() || tmdbId.isNotBlank() || deletedAt > 0L) {
+            val extra = DesktopExtraFields(imdbId = imdbId, tmdbId = tmdbId, deletedAt = deletedAt)
+            desktopExtraFieldsByKey[effectiveId] = extra
+            desktopExtraFieldsByKey[recomputedNorm] = extra
+        }
+
+        return WatchlistEntry(
+            id = effectiveId,
+            normalizedTitle = recomputedNorm,
+            title = effectiveTitle,
+            mediaType = mediaType,
+            status = status,
+            posterUrl = obj.optString("posterUrl", "").trim(),
+            backdropUrl = obj.optString("backdropUrl", "").trim(),
+            year = obj.optString("year", "").trim(),
+            genre = obj.optString("genre", "").trim(),
+            addedAt = addedAt,
+            updatedAt = effectiveUpdatedAt,
+            isDeleted = isDeleted
+        )
+    }
+
+    private fun parseRemoteEntries(remoteJson: String): List<WatchlistEntry> {
+        val root = JSONObject(remoteJson)
+        val parsed = LinkedHashMap<String, WatchlistEntry>()
+
+        fun collect(entry: WatchlistEntry?) {
+            if (entry == null) return
+            val key = WatchlistManager.canonicalKey(entry.id, entry.title)
+            val existing = parsed[key]
+            if (existing == null) {
+                parsed[key] = entry
+            } else if (entry.updatedAt > existing.updatedAt ||
+                (entry.updatedAt == existing.updatedAt && entry.isDeleted && !existing.isDeleted)
+            ) {
+                parsed[key] = entry
+            }
+        }
+
+        // Accept "entries" as JSONArray or JSONObject map
+        val entriesRaw = root.opt("entries")
+        when (entriesRaw) {
+            is JSONArray -> {
+                for (i in 0 until entriesRaw.length()) {
+                    entriesRaw.optJSONObject(i)?.let { collect(parseRemoteEntryObject(it)) }
+                }
+            }
+            is JSONObject -> {
+                val keys = entriesRaw.keys()
+                while (keys.hasNext()) {
+                    val mapKey = keys.next()
+                    entriesRaw.optJSONObject(mapKey)?.let { collect(parseRemoteEntryObject(it, mapKey)) }
+                }
+            }
+        }
+
+        // Accept "items" as JSONArray
+        val itemsArray = root.optJSONArray("items")
+        if (itemsArray != null) {
+            for (i in 0 until itemsArray.length()) {
+                itemsArray.optJSONObject(i)?.let { collect(parseRemoteEntryObject(it)) }
+            }
+        }
+
+        return parsed.values.toList()
+    }
+
+    private fun buildV2PayloadSnapshot(): Pair<String, String> {
+        val sortedEntries = WatchlistManager.snapshotAllEntries()
+            .sortedWith(compareBy({ it.normalizedTitle.ifBlank { it.id } }, { it.id }))
+
+        val entriesArray = JSONArray()
+        val itemsArray = JSONArray()
+
+        for (entry in sortedEntries) {
+            val normTitle = WatchlistManager.normalizeTitle(entry.title)
+                .ifBlank { entry.normalizedTitle.ifBlank { entry.id } }
+            val extra = desktopExtraFieldsByKey[entry.id] ?: desktopExtraFieldsByKey[normTitle]
+            val effectiveDeletedAt = if (entry.isDeleted) {
+                maxOf(entry.updatedAt, extra?.deletedAt ?: 0L)
+            } else {
+                0L
+            }
+
+            fun buildEntryJson(): JSONObject = JSONObject().apply {
+                put("id", entry.id)
+                put("title", entry.title)
+                put("normalizedTitle", normTitle)
+                put("mediaType", entry.mediaType.name)
+                put("status", entry.status.name)
+                put("posterUrl", entry.posterUrl)
+                put("backdropUrl", entry.backdropUrl)
+                put("year", entry.year)
+                put("genre", entry.genre)
+                put("imdbId", extra?.imdbId.orEmpty())
+                put("tmdbId", extra?.tmdbId.orEmpty())
+                put("addedAt", entry.addedAt)
+                put("updatedAt", entry.updatedAt)
+                put("isDeleted", entry.isDeleted)
+                put("deletedAt", effectiveDeletedAt)
+            }
+
+            entriesArray.put(buildEntryJson())
+            itemsArray.put(buildEntryJson())
+        }
+
+        val itemsHash = try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.digest(itemsArray.toString().toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            itemsArray.toString().hashCode().toString()
+        }
+
+        val root = JSONObject().apply {
+            put("version", 2)
+            put("updatedAt", System.currentTimeMillis())
+            put("entries", entriesArray)
+            put("items", itemsArray)
+        }
+        return root.toString() to itemsHash
+    }
+
     private fun downloadAndMergeFile(driveService: Drive, fileId: String): Boolean {
         val outputStream = ByteArrayOutputStream()
         driveService.files().get(fileId)
@@ -139,10 +318,10 @@ class DriveWatchlistSync(private val context: Context) {
         val remoteJson = outputStream.toString("UTF-8")
         if (remoteJson.isBlank()) return false
 
-        val remotePayload = WatchlistPayload.fromJsonString(remoteJson)
-        if (remotePayload.items.isEmpty()) return false
+        val remoteItems = parseRemoteEntries(remoteJson)
+        if (remoteItems.isEmpty()) return false
 
-        return WatchlistManager.mergeRemoteEntries(appContext, remotePayload.items)
+        return WatchlistManager.mergeRemoteEntries(appContext, remoteItems)
     }
 
     /**
@@ -235,8 +414,8 @@ class DriveWatchlistSync(private val context: Context) {
                     }
                 }
 
-                // 2. Prepare deterministic merged local payload & items-only hash
-                val (payloadJson, payloadHash) = WatchlistManager.buildPayloadSnapshot()
+                // 2. Prepare deterministic merged local V2 payload & items-only hash
+                val (payloadJson, payloadHash) = buildV2PayloadSnapshot()
                 val needsLegacyMigration = target.legacyRootFileIds.isNotEmpty() || mergedLegacyRoot
 
                 if (!force &&

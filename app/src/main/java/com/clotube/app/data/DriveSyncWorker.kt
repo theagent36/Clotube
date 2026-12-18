@@ -16,7 +16,11 @@ class DriveSyncWorker(
     private val delegate = com.clotube.app.sync.DriveSyncWorker(appContext, workerParams)
 
     override suspend fun doWork(): Result {
-        return delegate.doWork()
+        val delegateResult = delegate.doWork()
+        runCatching {
+            DriveSequenceSync.getInstance(applicationContext).syncBidirectional(force = true)
+        }
+        return delegateResult
     }
 
     companion object {

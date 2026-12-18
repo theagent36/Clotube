@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
@@ -70,13 +71,17 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.clotube.app.data.AndroidWatchHistoryManager
 import com.clotube.app.data.DriveCatalogMatcher
+import com.clotube.app.data.DriveSequenceSync
 import com.clotube.app.data.DriveSyncWorker
 import com.clotube.app.data.DriveWatchHistorySync
 import com.clotube.app.data.DriveWatchlistSync
 import com.clotube.app.data.MediaArtworkResolver
 import com.clotube.app.data.MetadataDiskCache
+import com.clotube.app.data.SequenceManager
 import com.clotube.app.data.WatchHistoryPayloadV2
+import com.clotube.app.data.WatchSequence
 import com.clotube.app.data.WatchlistManager
+import com.clotube.app.model.WatchlistEntry
 import com.clotube.app.model.WatchlistMediaType
 import com.clotube.app.model.WatchlistStatus
 import kotlinx.coroutines.joinAll
@@ -89,13 +94,12 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import com.clotube.app.media.VlcPlayerManager
 import com.clotube.app.model.Episode
-import org.videolan.libvlc.MediaPlayer
 import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 // Persist the series catalog via unified CatalogCacheManager
@@ -141,6 +145,25 @@ sealed interface HeroSlotState {
     data class ContinueWatching(val item: ContinueWatchingDisplayData) : HeroSlotState
     data class FeaturedFallback(val movie: Movie) : HeroSlotState
 }
+
+@Keep
+@androidx.compose.runtime.Immutable
+data class ResolvedWatchlistItem(
+    val dedupKey: String,
+    val entry: WatchlistEntry,
+    val matchedDriveMovie: Movie?,
+    val matchedDriveSeries: TvSeries?,
+    val isInDrive: Boolean,
+    val liveDrivePoster: String?
+)
+
+@Keep
+@androidx.compose.runtime.Immutable
+data class WatchlistScreenSnapshot(
+    val isLoading: Boolean = true,
+    val items: List<ResolvedWatchlistItem> = emptyList(),
+    val totalSavedCount: Int = 0
+)
 
 @Keep
 data class VideoUiState(
@@ -191,8 +214,15 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     private val _heroSlotState = MutableStateFlow<HeroSlotState>(HeroSlotState.Resolving)
     val heroSlotState: StateFlow<HeroSlotState> = _heroSlotState.asStateFlow()
 
+    private val _continueWatchingShelfState = MutableStateFlow<List<ContinueWatchingDisplayData>>(emptyList())
+    val continueWatchingShelfState: StateFlow<List<ContinueWatchingDisplayData>> = _continueWatchingShelfState.asStateFlow()
+
     private val hasResolvedContinueWatchingLatch = AtomicBoolean(false)
     private val hasConfirmedEmptyHistoryLatch = AtomicBoolean(false)
+    private val isLocalBootHydrated = AtomicBoolean(false)
+    private val hasStartedBootBackgroundSync = AtomicBoolean(false)
+    private val hasTriggeredStartupOnboarding = AtomicBoolean(false)
+    private val localBootHydrationMutex = Mutex()
     private val metadataRevision = MutableStateFlow(0L)
     private val heroReconcileMutex = Mutex()
     private var cwEnrichmentJob: Job? = null
@@ -200,99 +230,249 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
     val savedProfiles: StateFlow<List<SavedAccountProfile>> = ProfileManager.savedProfiles
 
-    /**
-     * Initiates startup state resolution:
-     * 1. Awaits Frame-1 local disk hydration (snapshot + catalog).
-     * 2. Authoritative timestamp-fenced pull of clotube_active_sync.json & clotube_archive.json from Drive.
-     * 3. Reconciles HeroSlotState and pre-warms Hero artwork before unlocking HomeScreen.
-     */
-    suspend fun prepareInitialState() = withContext(Dispatchers.IO) {
-        try {
-            WatchlistManager.ensureLoaded(getApplication())
-            ProfileManager.ensureLoaded(getApplication())
-            MetadataDiskCache.ensureLoaded(getApplication())
-        } catch (e: Exception) {
-            Log.w(TAG, "Startup cache preload warning: ${e.message}")
-        }
+    val sequencesState: StateFlow<List<WatchSequence>> = SequenceManager.sequences
+        .map { list -> list.filter { !it.isDeleted } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, SequenceManager.getActiveSequences())
 
-        // Hydrate active BYOC session if present so Drive credentials are immediately ready
-        if (com.clotube.app.data.ByocConfigManager.hasActiveByocSession(getApplication())) {
-            val session = com.clotube.app.data.ByocConfigManager.getSession(getApplication())
-            if (session != null && (session.refreshToken.isNotBlank() || session.accessToken.isNotBlank())) {
-                ProfileManager.registerOrActivateProfile(
-                    getApplication(),
-                    email = session.userEmail,
-                    displayName = session.userName,
-                    photoUrl = session.userAvatarUrl
-                )
-                withContext(Dispatchers.Main) {
-                    _uiState.update {
-                        it.copy(
-                            isSignedIn = true,
-                            userEmail = session.userEmail,
-                            userName = session.userName,
-                            userAvatarUrl = session.userAvatarUrl,
-                            accessToken = session.accessToken
+    private val _watchlistSnapshot = MutableStateFlow(WatchlistScreenSnapshot(isLoading = true))
+    val watchlistSnapshot: StateFlow<WatchlistScreenSnapshot> = _watchlistSnapshot.asStateFlow()
+
+    private val watchlistFuzzyMatchMemo = ConcurrentHashMap<String, Pair<String?, String?>>()
+    private val watchlistComputeMutex = Mutex()
+
+    private val tabHistoryStack = ArrayDeque<Pair<NavigationTab, String>>()
+    private val tabHistoryLock = Any()
+    private val _canNavigateBackInApp = MutableStateFlow(false)
+    val canNavigateBackInApp: StateFlow<Boolean> = _canNavigateBackInApp.asStateFlow()
+
+    /**
+     * Fast, idempotent local-only Frame-1 hydration (<150ms on Dispatchers.IO):
+     * initializes ProfileManager, MetadataDiskCache, CatalogCacheManager,
+     * Layer 1 HeroSlotState, and Layer 2 continueWatchingShelfState without network blocking.
+     */
+    suspend fun hydrateLocalBootState() = withContext(Dispatchers.IO) {
+        if (isLocalBootHydrated.get()) return@withContext
+        localBootHydrationMutex.withLock {
+            if (isLocalBootHydrated.get()) return@withLock
+            val app = getApplication<Application>()
+            try {
+                ProfileManager.ensureLoaded(app)
+                MetadataDiskCache.ensureLoaded(app)
+                WatchlistManager.ensureLoaded(app)
+                SequenceManager.ensureLoaded(app)
+                AndroidWatchHistoryManager.ensureArchiveLoaded(app)
+
+                if (com.clotube.app.data.ByocConfigManager.hasActiveByocSession(app)) {
+                    val session = com.clotube.app.data.ByocConfigManager.getSession(app)
+                    if (session != null && (session.refreshToken.isNotBlank() || session.accessToken.isNotBlank())) {
+                        ProfileManager.registerOrActivateProfile(
+                            app,
+                            email = session.userEmail,
+                            displayName = session.userName,
+                            photoUrl = session.userAvatarUrl
+                        )
+                        _uiState.update {
+                            it.copy(
+                                isSignedIn = true,
+                                userEmail = session.userEmail,
+                                userName = session.userName,
+                                userAvatarUrl = session.userAvatarUrl,
+                                accessToken = session.accessToken
+                            )
+                        }
+                    }
+                }
+
+                val activeEmail = ContinueWatchingSnapshotStore.resolveActiveProfileEmail(app)
+                val snapshot = ContinueWatchingSnapshotStore.loadSnapshot(app, activeEmail)
+                val shelfItems = ContinueWatchingSnapshotStore.loadShelfSnapshot(app, activeEmail)
+
+                val cached = catalogCacheManager.getCachedCatalog()
+                val diskSeries = loadCatalogFromDisk(app)
+                val combinedSeries = if (diskSeries.isNotEmpty()) {
+                    val diskMap = diskSeries.associateBy { it.id }
+                    val mergedFromCache = cached.series.map { s ->
+                        val d = diskMap[s.id]
+                        if (d != null && d.seasons.isNotEmpty() && s.seasons.isEmpty()) d else s
+                    }
+                    val freshIds = cached.series.map { it.id }.toSet()
+                    mergedFromCache + diskSeries.filter { it.id !in freshIds }
+                } else {
+                    cached.series
+                }
+
+                var mappedDomainMovies: List<Movie> = emptyList()
+                val hasAnyCachedData = cached.movies.isNotEmpty() || combinedSeries.isNotEmpty()
+                if (hasAnyCachedData) {
+                    val progressMap = _uiState.value.watchProgressMap
+                    val mappedMovies = cached.movies.map { movie ->
+                        val cleanTitle = when {
+                            movie.displayTitle.equals("My People, My Homeland", ignoreCase = true) -> "The Vast of Night"
+                            movie.displayTitle.contains("uindex", ignoreCase = true) || movie.displayTitle.startsWith("www", ignoreCase = true) -> {
+                                val (q, _) = OnlineMetadataResolver.extractMovieQueryAndYear(movie.displayTitle)
+                                if (q.isNotBlank()) q else movie.displayTitle
+                            }
+                            else -> movie.displayTitle
+                        }
+
+                        val effectiveLang: String
+                        val effectiveIndustry: String
+                        val effectiveFolderClass: Boolean
+                        val effectiveSourceFolder = movie.sourceFolder
+
+                        if (movie.language.isNotBlank() && movie.industry.isNotBlank()) {
+                            effectiveLang = movie.language
+                            effectiveIndustry = movie.industry
+                            effectiveFolderClass = movie.isFolderClassified
+                        } else {
+                            val folderClass = if (movie.sourceFolder.isNotBlank()) {
+                                MovieIndustryResolver.classifyDriveFolder(movie.sourceFolder, isDirectChildOfMoviesRoot = true)
+                            } else null
+
+                            if (folderClass != null && folderClass.isExplicitCategoryFolder) {
+                                effectiveLang = folderClass.language
+                                effectiveIndustry = folderClass.sectionLabel
+                                effectiveFolderClass = true
+                            } else {
+                                val cachedMeta = OnlineMetadataResolver.getCachedMovieMetadata(app, cleanTitle.ifBlank { movie.title })
+                                    ?: OnlineMetadataResolver.getCachedMovieMetadata(app, movie.id)
+                                val detected = cachedMeta?.originalLanguage?.takeIf { it.isNotBlank() }
+                                    ?: MovieIndustryResolver.extractLanguageFromFileName(cleanTitle)
+                                    ?: MovieIndustryResolver.extractLanguageFromFileName(movie.title)
+                                    ?: MovieIndustryResolver.deduceLanguageFromScript(cleanTitle.ifBlank { movie.title })
+                                val info = MovieIndustryResolver.toIndustryInfo(detected)
+                                effectiveLang = info.language
+                                effectiveIndustry = info.sectionLabel
+                                effectiveFolderClass = false
+                            }
+                        }
+
+                        val prog = progressMap[movie.id]
+                        val updated = movie.copy(
+                            displayTitle = cleanTitle,
+                            language = effectiveLang,
+                            industry = effectiveIndustry,
+                            sourceFolder = effectiveSourceFolder,
+                            isFolderClassified = effectiveFolderClass
+                        )
+                        if (prog != null) updated.copy(watchProgressFraction = prog.progressFraction) else updated
+                    }
+                    val mappedSeries = combinedSeries.map { series ->
+                        val seriesEpProgress = progressMap.values
+                            .filter { it.seriesId == series.id || series.seasons.any { s -> s.episodes.any { ep -> ep.id == it.fileId } } }
+                            .maxByOrNull { it.lastWatchedTimestamp }
+                        val seriesFraction = seriesEpProgress?.progressFraction ?: 0f
+
+                        val updatedSeasons = series.seasons.map { season ->
+                            season.copy(
+                                episodes = season.episodes.map { ep ->
+                                    val epProg = progressMap[ep.id]
+                                    if (epProg != null) ep.copy(watchProgressFraction = epProg.progressFraction) else ep
+                                }
+                            )
+                        }
+                        series.copy(watchProgressFraction = seriesFraction, seasons = updatedSeasons)
+                    }
+
+                    mappedDomainMovies = mappedMovies.map { it.toMovie() }
+                    _moviesState.value = mappedMovies
+                    _moviesList.value = mappedDomainMovies
+                    _seriesState.value = mappedSeries
+                    _isInitialLoading.value = false
+
+                    _uiState.update { current ->
+                        current.copy(
+                            videos = mappedMovies,
+                            movies = mappedDomainMovies,
+                            moviesList = mappedMovies,
+                            filteredVideos = applyFilterAndSearch(mappedMovies, current.selectedFilter, current.searchQuery),
+                            tvSeriesList = mappedSeries,
+                            isInitialLoading = false,
+                            isLoading = false
                         )
                     }
                 }
+
+                if (snapshot.item != null) {
+                    hasConfirmedEmptyHistoryLatch.set(false)
+                    hasResolvedContinueWatchingLatch.set(true)
+                    _heroSlotState.value = HeroSlotState.ContinueWatching(snapshot.item)
+                    val reconciledShelf = ContinueWatchingSnapshotStore.reconcileShelfSnapshotWithHero(
+                        context = app,
+                        profileEmail = activeEmail,
+                        heroItem = snapshot.item,
+                        confirmedEmpty = false,
+                        updatedAt = snapshot.updatedAt
+                    )
+                    _continueWatchingShelfState.value = reconciledShelf.ifEmpty { listOf(snapshot.item) }
+                } else if (snapshot.confirmedEmpty && mappedDomainMovies.isNotEmpty()) {
+                    hasConfirmedEmptyHistoryLatch.set(true)
+                    _heroSlotState.value = HeroSlotState.FeaturedFallback(mappedDomainMovies.first())
+                    _continueWatchingShelfState.value = emptyList()
+                } else {
+                    if (snapshot.confirmedEmpty) {
+                        hasConfirmedEmptyHistoryLatch.set(true)
+                        _continueWatchingShelfState.value = emptyList()
+                    } else if (shelfItems.isNotEmpty()) {
+                        _continueWatchingShelfState.value = shelfItems
+                    }
+                }
+
+                recomputeWatchlistSnapshotNow(app, mappedDomainMovies, combinedSeries)
+
+                isLocalBootHydrated.set(true)
+                Log.d(TAG, "Frame-1 local boot hydration complete: movies=${mappedDomainMovies.size}, series=${combinedSeries.size}, hero=${snapshot.item?.mediaId ?: "none"}, shelf=${_continueWatchingShelfState.value.size}")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed hydrating local boot state: ${e.message}", e)
+                val hasAnyContent = _moviesState.value.isNotEmpty() || _seriesState.value.isNotEmpty()
+                _isInitialLoading.value = !hasAnyContent
+                _uiState.update { it.copy(isInitialLoading = !hasAnyContent) }
             }
         }
+    }
 
-        // 1. Ensure disk catalog cache + snapshot are hydrated
-        try {
-            diskHydrationJob?.join()
-            if (_seriesState.value.isEmpty()) {
-                val cachedSeries = loadCatalogFromDisk(getApplication())
-                if (cachedSeries.isNotEmpty()) {
-                    _seriesState.value = cachedSeries
-                    _uiState.update { it.copy(tvSeriesList = cachedSeries) }
-                }
-            }
-        } catch (_: Exception) {}
+    /**
+     * Initiates startup state resolution:
+     * 1. Hydrates local disk state immediately (<150ms, idempotent).
+     * 2. Launches deduplicated Google Drive V2 history sync, watchlist pull, and catalog refresh
+     *    non-blockingly on Dispatchers.IO without holding callers or the boot gate.
+     */
+    suspend fun prepareInitialState() {
+        hydrateLocalBootState()
 
-        // 2. Authoritative timestamp-fenced pull & self-healing merge from Drive (up to 9.5s)
-        try {
-            withTimeoutOrNull(9_500L) {
-                driveWatchHistorySync.pullAndMerge(getApplication(), force = true)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Boot Drive history sync failed: ${e.message}", e)
+        if (!hasStartedBootBackgroundSync.compareAndSet(false, true)) {
+            return
         }
 
-        // 3. Reconcile HeroSlotState & pre-warm hero artwork if available
-        try {
-            reconcileHeroSlotState()
-            val currentHero = _heroSlotState.value
-            if (currentHero is HeroSlotState.ContinueWatching && currentHero.item.displayThumbnailUrl.isBlank()) {
-                withTimeoutOrNull(1_200L) {
-                    cwEnrichmentJob?.join()
-                }
-            }
-            val finalHero = _heroSlotState.value
-            if (finalHero is HeroSlotState.ContinueWatching && finalHero.item.displayThumbnailUrl.isNotBlank()) {
-                preloadStage1ImageWithKey(
-                    url = finalHero.item.displayThumbnailUrl,
-                    cacheKey = "cw_hero_${finalHero.item.mediaId}"
-                )
-            }
-        } catch (_: Exception) {}
-
-        // 4. Non-blocking watchlist sync after boot gate opens
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                withTimeoutOrNull(6_000L) {
-                    DriveWatchlistSync.getInstance(getApplication()).pullFromCloud(force = true)
+                val app = getApplication<Application>()
+                val hasByocSession = com.clotube.app.data.ByocConfigManager.hasActiveByocSession(app)
+                val lastAccount = GoogleSignIn.getLastSignedInAccount(app)
+                val isUserSignedIn = hasByocSession ||
+                    (lastAccount != null && com.clotube.app.auth.GoogleAuthManager.hasAllDrivePermissions(app, lastAccount))
+                if (!isUserSignedIn) {
+                    return@launch
                 }
-                reconcileWatchedMoviesToWatchlistAsync()
-            } catch (_: Exception) {}
+
+                // Deduplicated Drive V2 history pull & merge (shares cooldown/in-flight guard with onResume)
+                syncFromCloud(force = false)
+
+                // Non-blocking watchlist & sequence sync (with built-in cooldown guards)
+                DriveWatchlistSync.getInstance(app).triggerForegroundPull(force = false)
+                DriveSequenceSync.getInstance(app).syncBidirectional(force = false)
+
+                // Ensure catalog refresh starts if initStaleWhileRevalidateFlow hasn't already kicked it off
+                if (catalogLoadingJob == null && hasTriggeredStartupOnboarding.compareAndSet(false, true)) {
+                    checkFolderOnboarding()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Background startup sync warning: ${e.message}")
+            }
         }
     }
 
     init {
-        try {
-            WatchlistManager.ensureLoaded(getApplication())
-        } catch (_: Exception) {}
         DriveCatalogScanner.driveServiceProvider = { getDriveService() }
         com.clotube.app.media.DriveStreamEngine.initialize { forceRefresh ->
             if (forceRefresh) {
@@ -310,13 +490,6 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     val tokenRefreshProvider by lazy {
         com.clotube.app.auth.TokenRefreshProvider(getApplication(), tokenRepository, authRepository)
     }
-
-    val vlcPlayerManager = VlcPlayerManager(
-        context = application,
-        tokenProvider = { getValidAccessToken() }
-    )
-    val mediaPlayer: MediaPlayer get() = vlcPlayerManager.getOrCreateMediaPlayer()
-    val player: MediaPlayer get() = mediaPlayer
 
     suspend fun getValidAccessToken(forceRefresh: Boolean = false): String = withContext(Dispatchers.IO) {
         if (forceRefresh) {
@@ -392,63 +565,14 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun prepareAndPlayMovie(fileId: String, startPositionMs: Long = 0L) {
-        val movie = getMovieById(fileId)
-        val movieTitle = movie?.title?.ifBlank { null } ?: movie?.displayTitle?.ifBlank { null } ?: "Untitled Movie"
-        viewModelScope.launch(Dispatchers.IO) {
-            val downloadRepo = com.clotube.app.data.DownloadRepository(getApplication())
-            val localFile = downloadRepo.resolveVerifiedOfflineFile(fileId)
-            val initialSeek = if (startPositionMs > 0L) {
-                val totalDuration = movie?.durationMs ?: 0L
-                val isNearEof = (totalDuration > 0L && startPositionMs >= totalDuration - 30_000L)
-                if (isNearEof) 0L else startPositionMs
-            } else {
-                val savedProgress = playbackHistoryManager.getProgressSync(fileId)
-                val totalDuration = if (savedProgress != null && savedProgress.durationMs > 0L) savedProgress.durationMs else (movie?.durationMs ?: 0L)
-                val isCompletedOrNearEof = (savedProgress != null && (
-                    savedProgress.progressFraction >= 0.90f ||
-                    (totalDuration > 0L && savedProgress.positionMs >= totalDuration - 30_000L)
-                ))
-                if (isCompletedOrNearEof || savedProgress == null || savedProgress.positionMs <= 2000L) {
-                    0L
-                } else {
-                    savedProgress.positionMs
-                }
-            }
-            withContext(Dispatchers.Main) {
-                registerActivePlayer(vlcPlayerManager.getOrCreateMediaPlayer())
-                vlcPlayerManager.play(
-                    fileId = fileId,
-                    localFile = localFile,
-                    startPositionMs = initialSeek
-                )
-            }
-        }
+        // Playback is handled directly by Media3 ClotubeVideoPlayer
     }
 
     fun prepareAndPlayEpisode(episode: Episode, startPositionMs: Long = 0L) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val downloadRepo = com.clotube.app.data.DownloadRepository(getApplication())
-            val localFile = downloadRepo.resolveVerifiedOfflineFile(episode.id)
-            val initialSeek = if (startPositionMs > 0L) {
-                val totalDuration = episode.durationMs
-                val isNearEof = (totalDuration > 0L && startPositionMs >= totalDuration - 30_000L)
-                if (isNearEof) 0L else startPositionMs
-            } else {
-                playbackHistoryManager.getResumePosition(episode.id)
-            }
-            withContext(Dispatchers.Main) {
-                registerActivePlayer(vlcPlayerManager.getOrCreateMediaPlayer())
-                vlcPlayerManager.play(
-                    fileId = episode.id,
-                    localFile = localFile,
-                    startPositionMs = initialSeek
-                )
-            }
-        }
+        // Playback is handled directly by Media3 ClotubeVideoPlayer
     }
 
     fun clearActiveEpisode() {
-        vlcPlayerManager.stopAndDetachSafely()
     }
 
     fun getStreamUrlForEpisode(episodeId: String): String {
@@ -487,48 +611,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     val hasNext: Boolean
         get() = isSeriesMode.value && currentEpisodeIndex.value >= 0 && currentEpisodeIndex.value < (_episodeList.value.size - 1)
 
-    @Volatile
-    private var activeMediaPlayer: MediaPlayer? = null
-
-    fun registerActivePlayer(activePlayer: MediaPlayer?) {
-        if (activePlayer == null) return
-        val current = activeMediaPlayer
-        if (current != null && current != activePlayer) {
-            stopAndReleaseCurrentPlayer()
-        }
-        activeMediaPlayer = activePlayer
-    }
-
-    fun unregisterActivePlayer(activePlayer: MediaPlayer?) {
-        if (activeMediaPlayer == activePlayer) {
-            activeMediaPlayer = null
-        }
-    }
-
     fun stopAndReleaseCurrentPlayer() {
-        val playerToStop = activeMediaPlayer
-        activeMediaPlayer = null
-        val sharedPlayer = vlcPlayerManager.activeMediaPlayerOrNull()
-        if (playerToStop != null && playerToStop != sharedPlayer) {
-            try {
-                if (!playerToStop.isReleased) {
-                    try { playerToStop.setEventListener(null) } catch (_: Throwable) {}
-                    try { playerToStop.stop() } catch (_: Throwable) {}
-                    try { playerToStop.detachViews() } catch (_: Throwable) {}
-                    CoroutineScope(Dispatchers.IO).launch {
-                        try {
-                            if (!playerToStop.isReleased) {
-                                playerToStop.release()
-                            }
-                        } catch (_: Throwable) {}
-                    }
-                }
-            } catch (e: Throwable) {
-                android.util.Log.e("VideoViewModel", "Error releasing active player: ${e.message}")
-            }
-        }
-        // Stop and detach views on shared vlcPlayerManager player WITHOUT destroying/poisoning it
-        vlcPlayerManager.stopAndDetachSafely()
     }
 
     fun selectEpisode(episode: Episode) {
@@ -556,120 +639,19 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playNextEpisode() {
         if (!hasNext) return
-        val currentIndex = _currentEpisodeIndex.value
-        val currentEp = _episodeList.value.getOrNull(currentIndex)
-        if (currentEp != null) {
-            val curPos = try { if (!mediaPlayer.isReleased) mediaPlayer.time else 0L } catch (_: Throwable) { 0L }
-            val dur = try { if (!mediaPlayer.isReleased) mediaPlayer.length else 0L } catch (_: Throwable) { 0L }
-            if (dur > 0L && curPos > 0L) {
-                viewModelScope.launch {
-                    val resolvedSId = getSeriesIdForEpisode(currentEp.id, currentEp.seriesTitle)
-                    playbackHistoryManager.saveProgress(
-                        fileId = currentEp.id,
-                        title = currentEp.title,
-                        seriesTitle = currentEp.seriesTitle.ifBlank { null },
-                        positionMs = curPos,
-                        durationMs = dur,
-                        isSeries = true,
-                        seriesId = resolvedSId,
-                        seasonNumber = currentEp.seasonNumber,
-                        episodeNumber = currentEp.episodeNumber,
-                        thumbnailUrl = currentEp.thumbnailUrl.ifBlank { null }
-                    )
-                }
-            }
-        }
-
-        val nextIndex = currentIndex + 1
+        val nextIndex = _currentEpisodeIndex.value + 1
         if (nextIndex !in 0 until _episodeList.value.size) return
         _currentEpisodeIndex.value = nextIndex
-        val nextEpisode = _episodeList.value[nextIndex]
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val downloadRepo = com.clotube.app.data.DownloadRepository(getApplication())
-            val localFile = downloadRepo.resolveVerifiedOfflineFile(nextEpisode.id)
-            withContext(Dispatchers.Main) {
-                vlcPlayerManager.play(
-                    fileId = nextEpisode.id,
-                    localFile = localFile,
-                    startPositionMs = 0L
-                )
-            }
-        }
     }
 
     fun playPreviousEpisode() {
         if (!hasPrevious) return
-        val time = try { if (!mediaPlayer.isReleased) mediaPlayer.time else 0L } catch (_: Throwable) { 0L }
-        if (time > 5000L) {
-            vlcPlayerManager.seekTo(0L)
-            return
-        }
-
-        val currentIndex = _currentEpisodeIndex.value
-        val currentEp = _episodeList.value.getOrNull(currentIndex)
-        if (currentEp != null) {
-            val curPos = time
-            val dur = try { if (!mediaPlayer.isReleased) mediaPlayer.length else 0L } catch (_: Throwable) { 0L }
-            if (dur > 0L && curPos > 0L) {
-                viewModelScope.launch {
-                    val resolvedSId = getSeriesIdForEpisode(currentEp.id, currentEp.seriesTitle)
-                    playbackHistoryManager.saveProgress(
-                        fileId = currentEp.id,
-                        title = currentEp.title,
-                        seriesTitle = currentEp.seriesTitle.ifBlank { null },
-                        positionMs = curPos,
-                        durationMs = dur,
-                        isSeries = true,
-                        seriesId = resolvedSId,
-                        seasonNumber = currentEp.seasonNumber,
-                        episodeNumber = currentEp.episodeNumber,
-                        thumbnailUrl = currentEp.thumbnailUrl.ifBlank { null }
-                    )
-                }
-            }
-        }
-
-        val prevIndex = currentIndex - 1
+        val prevIndex = _currentEpisodeIndex.value - 1
         if (prevIndex < 0) return
         _currentEpisodeIndex.value = prevIndex
-        val prevEpisode = _episodeList.value[prevIndex]
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val downloadRepo = com.clotube.app.data.DownloadRepository(getApplication())
-            val localFile = downloadRepo.resolveVerifiedOfflineFile(prevEpisode.id)
-            withContext(Dispatchers.Main) {
-                vlcPlayerManager.play(
-                    fileId = prevEpisode.id,
-                    localFile = localFile,
-                    startPositionMs = 0L
-                )
-            }
-        }
     }
 
-
-    val playerOrNull: MediaPlayer?
-        get() = try {
-            activeMediaPlayer?.takeIf { !it.isReleased } ?: vlcPlayerManager.activeMediaPlayerOrNull()
-        } catch (_: Throwable) {
-            null
-        }
-
     fun pauseActivePlayer() {
-        vlcPlayerManager.onAppPause()
-        try {
-            activeMediaPlayer?.let { player ->
-                if (!player.isReleased && player.isPlaying) {
-                    player.pause()
-                }
-            }
-            vlcPlayerManager.activeMediaPlayerOrNull()?.let { shared ->
-                if (!shared.isReleased && shared.isPlaying) {
-                    shared.pause()
-                }
-            }
-        } catch (_: Throwable) {}
     }
 
     fun getSelectedGoogleAccountName(): String? {
@@ -1495,6 +1477,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             val activeEmail = ContinueWatchingSnapshotStore.resolveActiveProfileEmail(app)
             val prevSnap = ContinueWatchingSnapshotStore.loadSnapshot(app, activeEmail)
             val prevItem = prevSnap.item
+            val effectiveUpdatedAt = maxOf(ramCandidate.timestamp, prevSnap.updatedAt)
             val metadataOrProgressImproved = prevItem == null ||
                 prevItem.mediaId != enrichedItem.mediaId ||
                 prevItem.currentPositionMs != enrichedItem.currentPositionMs ||
@@ -1508,9 +1491,51 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                     context = app,
                     profileEmail = activeEmail,
                     item = enrichedItem,
-                    updatedAt = maxOf(ramCandidate.timestamp, prevSnap.updatedAt)
+                    updatedAt = effectiveUpdatedAt
                 )
             }
+
+            val derivedShelf = ContinueWatchingSnapshotStore.deriveInProgressShelfItems(
+                context = app,
+                entries = entries,
+                archivedIds = archivedIds,
+                archivedItems = archivedItems
+            ).map { shelfItem ->
+                if (shelfItem.mediaId == enrichedItem.mediaId) {
+                    enrichedItem
+                } else {
+                    enrichDisplayDataLocally(
+                        base = shelfItem,
+                        allSeries = allSeries,
+                        allMovies = allMovies,
+                        existingHeroArtwork = shelfItem.displayThumbnailUrl
+                    )
+                }
+            }
+            val shelfWithHeroFirst = buildList {
+                add(enrichedItem)
+                derivedShelf.forEach { shelfItem ->
+                    if (shelfItem.mediaId != enrichedItem.mediaId &&
+                        (enrichedItem.seriesId.isNullOrBlank() || shelfItem.seriesId != enrichedItem.seriesId)
+                    ) {
+                        add(shelfItem)
+                    }
+                }
+            }
+            ContinueWatchingSnapshotStore.saveShelfSnapshot(
+                context = app,
+                profileEmail = activeEmail,
+                items = shelfWithHeroFirst,
+                updatedAt = effectiveUpdatedAt
+            )
+            val reconciledShelf = ContinueWatchingSnapshotStore.reconcileShelfSnapshotWithHero(
+                context = app,
+                profileEmail = activeEmail,
+                heroItem = enrichedItem,
+                confirmedEmpty = false,
+                updatedAt = effectiveUpdatedAt
+            )
+            _continueWatchingShelfState.value = reconciledShelf.ifEmpty { listOf(enrichedItem) }
 
             triggerCwBackgroundEnrichment(enrichedItem)
             return@withLock
@@ -1526,10 +1551,10 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                     allMovies = allMovies,
                     existingHeroArtwork = currentHeroCw.displayThumbnailUrl
                 )
+                val activeEmail = ContinueWatchingSnapshotStore.resolveActiveProfileEmail(app)
+                val prevSnap = ContinueWatchingSnapshotStore.loadSnapshot(app, activeEmail)
                 if (enrichedSnapshot != currentHeroCw) {
                     _heroSlotState.value = HeroSlotState.ContinueWatching(enrichedSnapshot)
-                    val activeEmail = ContinueWatchingSnapshotStore.resolveActiveProfileEmail(app)
-                    val prevSnap = ContinueWatchingSnapshotStore.loadSnapshot(app, activeEmail)
                     if (prevSnap.item != null && prevSnap.item.mediaId == enrichedSnapshot.mediaId) {
                         ContinueWatchingSnapshotStore.saveSnapshot(
                             context = app,
@@ -1539,12 +1564,28 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
+                val reconciledShelf = ContinueWatchingSnapshotStore.reconcileShelfSnapshotWithHero(
+                    context = app,
+                    profileEmail = activeEmail,
+                    heroItem = enrichedSnapshot,
+                    confirmedEmpty = false,
+                    updatedAt = prevSnap.updatedAt
+                )
+                _continueWatchingShelfState.value = reconciledShelf.ifEmpty { listOf(enrichedSnapshot) }
                 triggerCwBackgroundEnrichment(enrichedSnapshot)
             }
             return@withLock
         }
 
         if (hasConfirmedEmptyHistoryLatch.get()) {
+            val activeEmail = ContinueWatchingSnapshotStore.resolveActiveProfileEmail(app)
+            ContinueWatchingSnapshotStore.reconcileShelfSnapshotWithHero(
+                context = app,
+                profileEmail = activeEmail,
+                heroItem = null,
+                confirmedEmpty = true
+            )
+            _continueWatchingShelfState.value = emptyList()
             val firstMovie = allMovies.firstOrNull()
             if (firstMovie != null) {
                 val currentFallback = (currentHero as? HeroSlotState.FeaturedFallback)?.movie
@@ -1609,12 +1650,357 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    @OptIn(FlowPreview::class)
+    private fun observeSequenceReconciliation() {
+        viewModelScope.launch(Dispatchers.Default) {
+            diskHydrationJob?.join()
+            combine(
+                _moviesState,
+                _seriesState,
+                AndroidWatchHistoryManager.stateRevision,
+                androidx.compose.runtime.snapshotFlow { WatchlistManager.watchlistRevision },
+                SequenceManager.sequences.map { seqList -> seqList.map { it.id to it.updatedAt } }.distinctUntilChanged()
+            ) { movies, series, _, _, _ ->
+                movies.map { it.toMovie() } to series
+            }
+                .debounce(250L)
+                .collect { (movies, series) ->
+                    SequenceManager.reconcileWithDriveAndHistory(movies, series)
+                }
+        }
+    }
+
+    private fun strippedAlphaKey(raw: String): String {
+        if (raw.isBlank()) return ""
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            val lower = ch.lowercaseChar()
+            if (lower in 'a'..'z' || lower in '0'..'9') {
+                sb.append(lower)
+            }
+        }
+        return sb.toString()
+    }
+
+    private suspend fun recomputeWatchlistSnapshotNow(
+        app: Application,
+        movies: List<Movie>,
+        series: List<TvSeries>
+    ) = withContext(Dispatchers.Default) {
+        watchlistComputeMutex.withLock {
+            WatchlistManager.ensureLoaded(app)
+            val rawAll = WatchlistManager.getActiveItems(null)
+            if (rawAll.isEmpty()) {
+                _watchlistSnapshot.value = WatchlistScreenSnapshot(
+                    isLoading = false,
+                    items = emptyList(),
+                    totalSavedCount = 0
+                )
+                return@withLock
+            }
+
+            val movieById = HashMap<String, Movie>(movies.size * 2)
+            val movieByNorm = HashMap<String, Movie>(movies.size)
+            val movieByStripped = HashMap<String, Movie>(movies.size)
+            for (m in movies) {
+                movieById[m.id] = m
+                val trimmed = m.id.trim()
+                if (trimmed != m.id) movieById[trimmed] = m
+                movieById["drive_${m.id}"] = m
+                val norm = WatchlistManager.normalizeTitle(m.title)
+                if (norm.isNotBlank() && !movieByNorm.containsKey(norm)) {
+                    movieByNorm[norm] = m
+                }
+                val stripped = strippedAlphaKey(norm.ifBlank { m.title })
+                if (stripped.isNotBlank() && !movieByStripped.containsKey(stripped)) {
+                    movieByStripped[stripped] = m
+                }
+            }
+
+            val seriesById = HashMap<String, TvSeries>(series.size * 2)
+            val seriesByNorm = HashMap<String, TvSeries>(series.size)
+            val seriesByStripped = HashMap<String, TvSeries>(series.size)
+            for (s in series) {
+                seriesById[s.id] = s
+                val trimmed = s.id.trim()
+                if (trimmed != s.id) seriesById[trimmed] = s
+                seriesById["drive_${s.id}"] = s
+                val norm = WatchlistManager.normalizeTitle(s.title)
+                if (norm.isNotBlank() && !seriesByNorm.containsKey(norm)) {
+                    seriesByNorm[norm] = s
+                }
+                val stripped = strippedAlphaKey(norm.ifBlank { s.title })
+                if (stripped.isNotBlank() && !seriesByStripped.containsKey(stripped)) {
+                    seriesByStripped[stripped] = s
+                }
+            }
+
+            if (watchlistFuzzyMatchMemo.size > 4096) {
+                watchlistFuzzyMatchMemo.clear()
+            }
+
+            fun matchMovieFast(targetId: String, targetTitle: String, normTitle: String, strippedTitle: String): Movie? {
+                val cleanId = targetId.trim()
+                if (!WatchlistManager.isTemporaryExternalId(cleanId)) {
+                    movieById[cleanId]?.let { return it }
+                    movieById[cleanId.removePrefix("drive_")]?.let { return it }
+                }
+                if (normTitle.isNotBlank()) {
+                    movieByNorm[normTitle]?.let { return it }
+                }
+                if (strippedTitle.isNotBlank()) {
+                    movieByStripped[strippedTitle]?.let { return it }
+                }
+                val memoKey = "${movies.size}_${series.size}_${cleanId}_${normTitle}"
+                watchlistFuzzyMatchMemo[memoKey]?.let { cachedPair ->
+                    return cachedPair.first?.let { movieById[it] }
+                }
+                val fuzzyMovie = DriveCatalogMatcher.findMatchingDriveMovie(movies, targetId, targetTitle)
+                if (fuzzyMovie != null) {
+                    val prev = watchlistFuzzyMatchMemo[memoKey]
+                    watchlistFuzzyMatchMemo[memoKey] = Pair(fuzzyMovie.id, prev?.second)
+                }
+                return fuzzyMovie
+            }
+
+            fun matchSeriesFast(targetId: String, targetTitle: String, normTitle: String, strippedTitle: String): TvSeries? {
+                val cleanId = targetId.trim()
+                if (!WatchlistManager.isTemporaryExternalId(cleanId)) {
+                    seriesById[cleanId]?.let { return it }
+                    seriesById[cleanId.removePrefix("drive_")]?.let { return it }
+                }
+                if (normTitle.isNotBlank()) {
+                    seriesByNorm[normTitle]?.let { return it }
+                }
+                if (strippedTitle.isNotBlank()) {
+                    seriesByStripped[strippedTitle]?.let { return it }
+                }
+                val memoKey = "${movies.size}_${series.size}_${cleanId}_${normTitle}"
+                watchlistFuzzyMatchMemo[memoKey]?.let { cachedPair ->
+                    return cachedPair.second?.let { seriesById[it] }
+                }
+                val fuzzySeries = DriveCatalogMatcher.findMatchingDriveSeries(series, targetId, targetTitle)
+                if (fuzzySeries != null) {
+                    val prev = watchlistFuzzyMatchMemo[memoKey]
+                    watchlistFuzzyMatchMemo[memoKey] = Pair(prev?.first, fuzzySeries.id)
+                }
+                return fuzzySeries
+            }
+
+            fun watchlistStatusRank(status: WatchlistStatus): Int = when (status) {
+                WatchlistStatus.WATCHED -> 3
+                WatchlistStatus.REWATCH -> 2
+                WatchlistStatus.WATCH_LATER -> 1
+                WatchlistStatus.UNWATCHED -> 0
+            }
+
+            fun mergeResolvedPair(
+                canonicalKey: String,
+                existing: ResolvedWatchlistItem,
+                incoming: ResolvedWatchlistItem
+            ): ResolvedWatchlistItem {
+                val preferIncoming = when {
+                    incoming.isInDrive != existing.isInDrive -> incoming.isInDrive
+                    watchlistStatusRank(incoming.entry.status) != watchlistStatusRank(existing.entry.status) ->
+                        watchlistStatusRank(incoming.entry.status) > watchlistStatusRank(existing.entry.status)
+                    else -> incoming.entry.updatedAt > existing.entry.updatedAt
+                }
+                val primary = if (preferIncoming) incoming else existing
+                val secondary = if (preferIncoming) existing else incoming
+
+                val mergedBase = WatchlistManager.mergeDuplicateEntries(existing.entry, incoming.entry)
+                val winningEntry = mergedBase.copy(
+                    id = primary.entry.id.ifBlank { mergedBase.id },
+                    normalizedTitle = canonicalKey,
+                    status = primary.entry.status,
+                    posterUrl = primary.entry.posterUrl.ifBlank { secondary.entry.posterUrl }.ifBlank { mergedBase.posterUrl },
+                    backdropUrl = primary.entry.backdropUrl.ifBlank { secondary.entry.backdropUrl }.ifBlank { mergedBase.backdropUrl }
+                )
+                return ResolvedWatchlistItem(
+                    dedupKey = canonicalKey,
+                    entry = winningEntry,
+                    matchedDriveMovie = primary.matchedDriveMovie ?: secondary.matchedDriveMovie,
+                    matchedDriveSeries = primary.matchedDriveSeries ?: secondary.matchedDriveSeries,
+                    isInDrive = existing.isInDrive || incoming.isInDrive,
+                    liveDrivePoster = primary.liveDrivePoster ?: secondary.liveDrivePoster
+                )
+            }
+
+            val resolvedMap = LinkedHashMap<String, ResolvedWatchlistItem>(rawAll.size)
+            val driveKeyToCanonical = HashMap<String, String>(rawAll.size)
+
+            for (entry in rawAll) {
+                val freshNorm = WatchlistManager.normalizeTitle(entry.title)
+                val normTitle = freshNorm.ifBlank { entry.normalizedTitle }
+                val strippedTitle = strippedAlphaKey(normTitle.ifBlank { entry.title })
+                var matchedDriveMovie: Movie? = null
+                var matchedDriveSeries: TvSeries? = null
+                if (entry.mediaType == WatchlistMediaType.SERIES) {
+                    matchedDriveSeries = matchSeriesFast(entry.id, entry.title, normTitle, strippedTitle)
+                    if (matchedDriveSeries == null) {
+                        matchedDriveMovie = matchMovieFast(entry.id, entry.title, normTitle, strippedTitle)
+                    }
+                } else {
+                    matchedDriveMovie = matchMovieFast(entry.id, entry.title, normTitle, strippedTitle)
+                    if (matchedDriveMovie == null) {
+                        matchedDriveSeries = matchSeriesFast(entry.id, entry.title, normTitle, strippedTitle)
+                    }
+                }
+
+                val cleanId = entry.id.trim()
+                val memoKey = "${movies.size}_${series.size}_${cleanId}_${normTitle}"
+                if (!watchlistFuzzyMatchMemo.containsKey(memoKey)) {
+                    watchlistFuzzyMatchMemo[memoKey] = Pair(matchedDriveMovie?.id, matchedDriveSeries?.id)
+                }
+
+                val isInDrive = matchedDriveMovie != null || matchedDriveSeries != null
+                val liveDrivePoster = matchedDriveMovie?.thumbnailUrl?.ifBlank { null }
+                    ?: matchedDriveSeries?.thumbnailUrl?.ifBlank { null }
+                    ?: matchedDriveSeries?.posterUrl?.ifBlank { null }
+
+                val driveMatchKey = matchedDriveMovie?.id?.let { "m:$it" }
+                    ?: matchedDriveSeries?.id?.let { "s:$it" }
+                val canonicalKey = (driveMatchKey?.let { driveKeyToCanonical[it] })
+                    ?: freshNorm.ifBlank { entry.normalizedTitle }.ifBlank { entry.id }
+                if (driveMatchKey != null && !driveKeyToCanonical.containsKey(driveMatchKey)) {
+                    driveKeyToCanonical[driveMatchKey] = canonicalKey
+                }
+
+                val candidate = ResolvedWatchlistItem(
+                    dedupKey = canonicalKey,
+                    entry = if (entry.normalizedTitle == canonicalKey) entry else entry.copy(normalizedTitle = canonicalKey),
+                    matchedDriveMovie = matchedDriveMovie,
+                    matchedDriveSeries = matchedDriveSeries,
+                    isInDrive = isInDrive,
+                    liveDrivePoster = liveDrivePoster
+                )
+                val existing = resolvedMap[canonicalKey]
+                resolvedMap[canonicalKey] = if (existing == null) {
+                    candidate
+                } else {
+                    mergeResolvedPair(canonicalKey, existing, candidate)
+                }
+            }
+
+            val resolvedList = resolvedMap.values.toList()
+            val nextSnapshot = WatchlistScreenSnapshot(
+                isLoading = false,
+                items = resolvedList,
+                totalSavedCount = resolvedList.size
+            )
+            if (_watchlistSnapshot.value != nextSnapshot) {
+                _watchlistSnapshot.value = nextSnapshot
+            }
+        }
+    }
+
+    private fun observeWatchlistSnapshot() {
+        viewModelScope.launch(Dispatchers.Default) {
+            diskHydrationJob?.join()
+            combine(
+                androidx.compose.runtime.snapshotFlow { WatchlistManager.watchlistRevision },
+                _moviesList,
+                _seriesState
+            ) { rev, movies, series ->
+                Triple(rev, movies, series)
+            }
+                .distinctUntilChanged { old, new ->
+                    old.first == new.first &&
+                        old.second.size == new.second.size &&
+                        old.third.size == new.third.size &&
+                        old.second == new.second &&
+                        old.third == new.third
+                }
+                .collect { (_, movies, series) ->
+                    val app = getApplication<Application>()
+                    val effectiveMovies = movies.ifEmpty { _moviesState.value.map { it.toMovie() } }
+                    recomputeWatchlistSnapshotNow(app, effectiveMovies, series)
+                }
+        }
+    }
+
     fun dismissContinueWatching(mediaId: String? = null) {
         val targetId = mediaId
             ?: (_heroSlotState.value as? HeroSlotState.ContinueWatching)?.item?.mediaId
             ?: _uiState.value.lastWatchedMedia?.fileId
         if (targetId != null) {
             deleteHistoryItem(targetId)
+        }
+    }
+
+    /**
+     * Dismisses a Continue Watching item from RAM, local snapshots, and Google Drive,
+     * immediately promoting the next in-progress item (or FeaturedFallback) into HeroSlotState.
+     */
+    fun dismissContinueWatchingItem(item: ContinueWatchingDisplayData) {
+        val targetId = item.mediaId.trim()
+        if (targetId.isBlank()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            playbackHistoryManager.removeContinueWatchingItem(
+                context = app,
+                mediaId = targetId,
+                seriesId = item.seriesId
+            )
+
+            heroReconcileMutex.withLock {
+                val entries = AndroidWatchHistoryManager.snapshotEntries()
+                val archivedIds = AndroidWatchHistoryManager.snapshotArchivedIds()
+                val archivedItems = AndroidWatchHistoryManager.snapshotArchivedItems()
+                val allSeries = _seriesState.value
+                val allMovies = _moviesList.value.ifEmpty { _moviesState.value.map { it.toMovie() } }
+
+                val remaining = ContinueWatchingSnapshotStore.deriveInProgressShelfItems(
+                    context = app,
+                    entries = entries,
+                    archivedIds = archivedIds,
+                    archivedItems = archivedItems
+                )
+                    .filter { it.mediaId != targetId }
+                    .map { shelfItem ->
+                        enrichDisplayDataLocally(
+                            base = shelfItem,
+                            allSeries = allSeries,
+                            allMovies = allMovies,
+                            existingHeroArtwork = shelfItem.displayThumbnailUrl
+                        )
+                    }
+
+                val activeEmail = ContinueWatchingSnapshotStore.resolveActiveProfileEmail(app)
+                if (remaining.isNotEmpty()) {
+                    val nextHero = remaining.first()
+                    hasConfirmedEmptyHistoryLatch.set(false)
+                    hasResolvedContinueWatchingLatch.set(true)
+                    _heroSlotState.value = HeroSlotState.ContinueWatching(nextHero)
+                    _continueWatchingShelfState.value = remaining
+                    ContinueWatchingSnapshotStore.saveSnapshot(
+                        context = app,
+                        profileEmail = activeEmail,
+                        item = nextHero
+                    )
+                    ContinueWatchingSnapshotStore.saveShelfSnapshot(
+                        context = app,
+                        profileEmail = activeEmail,
+                        items = remaining
+                    )
+                } else {
+                    ContinueWatchingSnapshotStore.markConfirmedEmpty(
+                        context = app,
+                        profileEmail = activeEmail
+                    )
+                    ContinueWatchingSnapshotStore.clearShelfSnapshot(app, activeEmail)
+                    hasResolvedContinueWatchingLatch.set(false)
+                    hasConfirmedEmptyHistoryLatch.set(true)
+                    _continueWatchingShelfState.value = emptyList()
+                    val fallbackMovie = allMovies.firstOrNull()
+                    _heroSlotState.value = if (fallbackMovie != null) {
+                        HeroSlotState.FeaturedFallback(fallbackMovie)
+                    } else {
+                        HeroSlotState.Resolving
+                    }
+                }
+            }
         }
     }
 
@@ -1652,6 +2038,33 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+    private fun buildCachedCastMap(
+        movies: List<Movie>,
+        series: List<TvSeries>
+    ): Map<String, List<String>> {
+        if (movies.isEmpty() && series.isEmpty()) return emptyMap()
+        val castMap = HashMap<String, List<String>>(movies.size + series.size)
+        for (movie in movies) {
+            val norm = WatchlistManager.normalizeTitle(movie.title)
+            if (norm.isBlank()) continue
+            val record = MetadataDiskCache.get("movie_$norm")
+                ?: MetadataDiskCache.get("movie:${movie.title.trim().lowercase()}")
+            if (record != null && record.overview.isNotBlank()) {
+                castMap[norm] = listOf(record.overview)
+            }
+        }
+        for (show in series) {
+            val norm = WatchlistManager.normalizeTitle(show.title)
+            if (norm.isBlank()) continue
+            val record = MetadataDiskCache.get("series_$norm")
+                ?: MetadataDiskCache.get("series:${show.title.trim().lowercase()}")
+            if (record != null && record.overview.isNotBlank()) {
+                castMap[norm] = listOf(record.overview)
+            }
+        }
+        return castMap
+    }
+
     val globalSearchResults: StateFlow<List<GlobalSearchResult>> = combine(
         _searchQuery,
         moviesList,
@@ -1673,17 +2086,77 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             .ifEmpty { movies }
             .ifEmpty { ui.moviesList.map { it.toMovie() } }
         val effectiveSeries = ui.tvSeriesList.ifEmpty { series }
-        GlobalCatalogSearchEngine.mergeDriveAndOnlineResults(
+        val cachedCastMap = buildCachedCastMap(effectiveMovies, effectiveSeries)
+
+        val merged = GlobalCatalogSearchEngine.mergeDriveAndOnlineResults(
             query = trimmedQuery,
             driveMovies = effectiveMovies,
             driveSeries = effectiveSeries,
             onlineResults = effectiveOnline
+        ).toMutableList()
+
+        // Forward MetadataDiskCache cast/overview matches so actor/director queries surface local Drive media
+        if (cachedCastMap.isNotEmpty()) {
+            val existingIds = merged.mapTo(HashSet(merged.size)) { it.id }
+            for (m in effectiveMovies) {
+                if (!existingIds.contains(m.id) &&
+                    DriveCatalogMatcher.matchesSearchQuery(m, trimmedQuery, cachedCastMap)
+                ) {
+                    existingIds.add(m.id)
+                    merged.add(
+                        0,
+                        GlobalSearchResult(
+                            id = m.id,
+                            title = m.title,
+                            normalizedTitle = WatchlistManager.normalizeTitle(m.title),
+                            mediaType = WatchlistMediaType.MOVIE,
+                            year = GlobalCatalogSearchEngine.extractYear(m.title),
+                            genre = m.genre,
+                            posterUrl = m.thumbnailUrl.orEmpty(),
+                            isInDrive = true,
+                            driveMovie = m,
+                            driveSeries = null
+                        )
+                    )
+                }
+            }
+            for (s in effectiveSeries) {
+                if (!existingIds.contains(s.id) &&
+                    DriveCatalogMatcher.matchesSearchQuery(s, trimmedQuery, cachedCastMap)
+                ) {
+                    existingIds.add(s.id)
+                    val thumb = s.posterUrl?.ifBlank { null }
+                        ?: s.backdropUrl?.ifBlank { null }
+                        ?: s.thumbnailUrl
+                    merged.add(
+                        0,
+                        GlobalSearchResult(
+                            id = s.id,
+                            title = s.title,
+                            normalizedTitle = WatchlistManager.normalizeTitle(s.title),
+                            mediaType = WatchlistMediaType.SERIES,
+                            year = GlobalCatalogSearchEngine.extractYear(s.title),
+                            genre = s.genre,
+                            overview = s.synopsis,
+                            posterUrl = thumb.orEmpty(),
+                            backdropUrl = s.backdropUrl.orEmpty(),
+                            rating = s.ratingBadge,
+                            isInDrive = true,
+                            driveMovie = null,
+                            driveSeries = s
+                        )
+                    )
+                }
+            }
+        }
+        merged
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = emptyList()
-    )
 
     suspend fun getLastWatchedEpisode(series: com.clotube.app.model.Series): com.clotube.app.model.Episode? {
         return playbackHistoryManager.getLastWatchedEpisode(series)
@@ -1836,6 +2309,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                 lastCloudSyncTimeMs.set(System.currentTimeMillis())
                 playbackHistoryManager.syncFromCloud(force = force)
                 DriveWatchlistSync.getInstance(getApplication()).pullFromCloud(force = force)
+                DriveSequenceSync.getInstance(getApplication()).pullFromCloud(force = force)
                 reconcileWatchedMoviesToWatchlistAsync()
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "syncFromCloud error: ${e.message}")
@@ -1858,147 +2332,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun hydrateFromDiskCacheImmediately(): Job {
         return viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val app = getApplication<Application>()
-                // Cold-Start Frame-1 Order: load profile, metadata disk cache, local archive store, and local CW snapshot first
-                ProfileManager.ensureLoaded(app)
-                MetadataDiskCache.ensureLoaded(app)
-                WatchlistManager.ensureLoaded(app)
-                AndroidWatchHistoryManager.ensureArchiveLoaded(app)
-
-                val activeEmail = ContinueWatchingSnapshotStore.resolveActiveProfileEmail(app)
-                val snapshot = ContinueWatchingSnapshotStore.loadSnapshot(app, activeEmail)
-
-                if (snapshot.item != null) {
-                    hasConfirmedEmptyHistoryLatch.set(false)
-                    hasResolvedContinueWatchingLatch.set(true)
-                    _heroSlotState.value = HeroSlotState.ContinueWatching(snapshot.item)
-                }
-
-                val cached = catalogCacheManager.getCachedCatalog()
-                val diskSeries = loadCatalogFromDisk(app)
-                val combinedSeries = if (diskSeries.isNotEmpty()) {
-                    val diskMap = diskSeries.associateBy { it.id }
-                    val mergedFromCache = cached.series.map { s ->
-                        val d = diskMap[s.id]
-                        if (d != null && d.seasons.isNotEmpty() && s.seasons.isEmpty()) d else s
-                    }
-                    val freshIds = cached.series.map { it.id }.toSet()
-                    mergedFromCache + diskSeries.filter { it.id !in freshIds }
-                } else {
-                    cached.series
-                }
-
-                val hasAnyCachedData = cached.movies.isNotEmpty() || combinedSeries.isNotEmpty()
-                if (hasAnyCachedData) {
-                    val progressMap = _uiState.value.watchProgressMap
-                    val mappedMovies = cached.movies.map { movie ->
-                        val cleanTitle = when {
-                            movie.displayTitle.equals("My People, My Homeland", ignoreCase = true) -> "The Vast of Night"
-                            movie.displayTitle.contains("uindex", ignoreCase = true) || movie.displayTitle.startsWith("www", ignoreCase = true) -> {
-                                val (q, _) = OnlineMetadataResolver.extractMovieQueryAndYear(movie.displayTitle)
-                                if (q.isNotBlank()) q else movie.displayTitle
-                            }
-                            else -> movie.displayTitle
-                        }
-
-                        val effectiveLang: String
-                        val effectiveIndustry: String
-                        val effectiveFolderClass: Boolean
-                        val effectiveSourceFolder = movie.sourceFolder
-
-                        if (movie.language.isNotBlank() && movie.industry.isNotBlank()) {
-                            effectiveLang = movie.language
-                            effectiveIndustry = movie.industry
-                            effectiveFolderClass = movie.isFolderClassified
-                        } else {
-                            val folderClass = if (movie.sourceFolder.isNotBlank()) {
-                                MovieIndustryResolver.classifyDriveFolder(movie.sourceFolder, isDirectChildOfMoviesRoot = true)
-                            } else null
-
-                            if (folderClass != null && folderClass.isExplicitCategoryFolder) {
-                                effectiveLang = folderClass.language
-                                effectiveIndustry = folderClass.sectionLabel
-                                effectiveFolderClass = true
-                            } else {
-                                val cachedMeta = OnlineMetadataResolver.getCachedMovieMetadata(app, cleanTitle.ifBlank { movie.title })
-                                    ?: OnlineMetadataResolver.getCachedMovieMetadata(app, movie.id)
-                                val detected = cachedMeta?.originalLanguage?.takeIf { it.isNotBlank() }
-                                    ?: MovieIndustryResolver.extractLanguageFromFileName(cleanTitle)
-                                    ?: MovieIndustryResolver.extractLanguageFromFileName(movie.title)
-                                    ?: MovieIndustryResolver.deduceLanguageFromScript(cleanTitle.ifBlank { movie.title })
-                                val info = MovieIndustryResolver.toIndustryInfo(detected)
-                                effectiveLang = info.language
-                                effectiveIndustry = info.sectionLabel
-                                effectiveFolderClass = false
-                            }
-                        }
-
-                        val prog = progressMap[movie.id]
-                        val updated = movie.copy(
-                            displayTitle = cleanTitle,
-                            language = effectiveLang,
-                            industry = effectiveIndustry,
-                            sourceFolder = effectiveSourceFolder,
-                            isFolderClassified = effectiveFolderClass
-                        )
-                        if (prog != null) updated.copy(watchProgressFraction = prog.progressFraction) else updated
-                    }
-                    val mappedSeries = combinedSeries.map { series ->
-                        val seriesEpProgress = progressMap.values
-                            .filter { it.seriesId == series.id || series.seasons.any { s -> s.episodes.any { ep -> ep.id == it.fileId } } }
-                            .maxByOrNull { it.lastWatchedTimestamp }
-                        val seriesFraction = seriesEpProgress?.progressFraction ?: 0f
-
-                        val updatedSeasons = series.seasons.map { season ->
-                            season.copy(
-                                episodes = season.episodes.map { ep ->
-                                    val epProg = progressMap[ep.id]
-                                    if (epProg != null) ep.copy(watchProgressFraction = epProg.progressFraction) else ep
-                                }
-                            )
-                        }
-                        series.copy(watchProgressFraction = seriesFraction, seasons = updatedSeasons)
-                    }
-
-                    val mappedDomainMovies = mappedMovies.map { it.toMovie() }
-                    _moviesState.value = mappedMovies
-                    _moviesList.value = mappedDomainMovies
-                    _seriesState.value = mappedSeries
-                    _isInitialLoading.value = false
-
-                    if (snapshot.item == null && snapshot.confirmedEmpty) {
-                        hasConfirmedEmptyHistoryLatch.set(true)
-                        val firstMovie = mappedDomainMovies.firstOrNull()
-                        if (firstMovie != null) {
-                            _heroSlotState.value = HeroSlotState.FeaturedFallback(firstMovie)
-                        }
-                    }
-
-                    _uiState.update { current ->
-                        current.copy(
-                            videos = mappedMovies,
-                            movies = mappedDomainMovies,
-                            moviesList = mappedMovies,
-                            filteredVideos = applyFilterAndSearch(mappedMovies, current.selectedFilter, current.searchQuery),
-                            tvSeriesList = mappedSeries,
-                            isInitialLoading = false,
-                            isLoading = false
-                        )
-                    }
-                    Log.d(TAG, "Frame-1 disk cache hydrated: ${mappedMovies.size} movies, ${mappedSeries.size} series, snapshot=${snapshot.item?.mediaId ?: if (snapshot.confirmedEmpty) "confirmedEmpty" else "none"}")
-                } else {
-                    if (snapshot.item == null && snapshot.confirmedEmpty) {
-                        hasConfirmedEmptyHistoryLatch.set(true)
-                    }
-                    Log.d(TAG, "Disk cache is empty; awaiting first streaming packet from Drive")
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed hydrating disk cache: ${e.message}", e)
-                val hasAnyContent = _moviesState.value.isNotEmpty() || _seriesState.value.isNotEmpty()
-                _isInitialLoading.value = !hasAnyContent
-                _uiState.update { it.copy(isInitialLoading = !hasAnyContent) }
-            }
+            hydrateLocalBootState()
         }
     }
 
@@ -2010,6 +2344,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
         playbackHistoryManager.setTokenProvider { getValidAccessToken() }
         DriveWatchlistSync.setTokenProvider { getValidAccessToken() }
+        DriveSequenceSync.setTokenProvider { getValidAccessToken() }
         playbackHistoryManager.nextEpisodeResolver = { sId, epId ->
             getNextEpisode(sId, epId)?.let { ep ->
                 com.clotube.app.data.EpisodeResumeInfo(
@@ -2053,6 +2388,8 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         }
         observePlaybackHistory()
         observeHeroSlotReconciliation()
+        observeSequenceReconciliation()
+        observeWatchlistSnapshot()
         initOfflineCatalog()
         initStaleWhileRevalidateFlow()
     }
@@ -2077,6 +2414,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                     hasResolvedContinueWatchingLatch.set(false)
                     hasConfirmedEmptyHistoryLatch.set(false)
                     _heroSlotState.value = HeroSlotState.Resolving
+                    _continueWatchingShelfState.value = emptyList()
                     _isInitialLoading.value = false
                     _uiState.update {
                         it.copy(
@@ -2096,7 +2434,9 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // Single coordinated startup revalidation
-            checkFolderOnboarding()
+            if (hasTriggeredStartupOnboarding.compareAndSet(false, true)) {
+                checkFolderOnboarding()
+            }
         }
     }
 
@@ -2203,9 +2543,23 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             _moviesState.value = emptyList()
             _moviesList.value = emptyList()
             _seriesState.value = emptyList()
+            MediaArtworkResolver.clearProvenanceCache()
+            isLocalBootHydrated.set(false)
+            hasStartedBootBackgroundSync.set(false)
             hasResolvedContinueWatchingLatch.set(false)
             hasConfirmedEmptyHistoryLatch.set(false)
             _heroSlotState.value = HeroSlotState.Resolving
+            _continueWatchingShelfState.value = emptyList()
+            synchronized(tabHistoryLock) {
+                tabHistoryStack.clear()
+                _canNavigateBackInApp.value = false
+            }
+            watchlistFuzzyMatchMemo.clear()
+            _watchlistSnapshot.value = WatchlistScreenSnapshot(
+                isLoading = false,
+                items = emptyList(),
+                totalSavedCount = 0
+            )
             _isInitialLoading.value = false
             _uiState.update {
                 it.copy(
@@ -2252,16 +2606,24 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                 photoUrl = account.photoUrl?.toString()
             )
             val snap = ContinueWatchingSnapshotStore.loadSnapshot(getApplication(), account.email)
+            val shelfSnap = ContinueWatchingSnapshotStore.loadShelfSnapshot(getApplication(), account.email)
             if (snap.item != null) {
                 hasResolvedContinueWatchingLatch.set(true)
                 _heroSlotState.value = HeroSlotState.ContinueWatching(snap.item)
+                _continueWatchingShelfState.value = shelfSnap.ifEmpty { listOf(snap.item) }
             } else if (snap.confirmedEmpty) {
                 hasConfirmedEmptyHistoryLatch.set(true)
+                _continueWatchingShelfState.value = emptyList()
+            } else if (shelfSnap.isNotEmpty()) {
+                _continueWatchingShelfState.value = shelfSnap
             }
             playbackHistoryManager.syncFromCloud()
             DriveWatchlistSync.getInstance(getApplication()).invalidateCache()
+            DriveSequenceSync.getInstance(getApplication()).invalidateCache()
             WatchlistManager.reloadProfile(getApplication(), account.email)
+            SequenceManager.reloadForActiveProfile(getApplication())
             DriveWatchlistSync.getInstance(getApplication()).pullFromCloud(force = true)
+            DriveSequenceSync.getInstance(getApplication()).pullFromCloud(force = true)
         }
     }
 
@@ -2274,17 +2636,28 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val switched = ProfileManager.switchToProfile(getApplication(), email)
             CatalogCacheManager.clearInMemoryCache()
+            MediaArtworkResolver.clearProvenanceCache()
             folderManager.resetSessionCache()
             driveWatchHistorySync.invalidateCache()
             AndroidWatchHistoryManager.clearInMemory(getApplication())
             DriveWatchlistSync.getInstance(getApplication()).invalidateCache()
+            DriveSequenceSync.getInstance(getApplication()).invalidateCache()
             WatchlistManager.reloadProfile(getApplication(), email)
             com.clotube.app.data.SearchHistoryManager.ensureLoaded(getApplication())
             DriveWatchlistSync.getInstance(getApplication()).pullFromCloud(force = true)
+            DriveSequenceSync.getInstance(getApplication()).pullFromCloud(force = true)
 
+            isLocalBootHydrated.set(false)
             hasResolvedContinueWatchingLatch.set(false)
             hasConfirmedEmptyHistoryLatch.set(false)
             _heroSlotState.value = HeroSlotState.Resolving
+            _continueWatchingShelfState.value = emptyList()
+            synchronized(tabHistoryLock) {
+                tabHistoryStack.clear()
+                _canNavigateBackInApp.value = false
+            }
+            watchlistFuzzyMatchMemo.clear()
+            _watchlistSnapshot.value = WatchlistScreenSnapshot(isLoading = true)
 
             withContext(Dispatchers.Main) {
                 _moviesState.value = emptyList()
@@ -2407,11 +2780,16 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                         photoUrl = session.userAvatarUrl
                     )
                     val snap = ContinueWatchingSnapshotStore.loadSnapshot(getApplication(), session.userEmail)
+                    val shelfSnap = ContinueWatchingSnapshotStore.loadShelfSnapshot(getApplication(), session.userEmail)
                     if (snap.item != null) {
                         hasResolvedContinueWatchingLatch.set(true)
                         _heroSlotState.value = HeroSlotState.ContinueWatching(snap.item)
+                        _continueWatchingShelfState.value = shelfSnap.ifEmpty { listOf(snap.item) }
                     } else if (snap.confirmedEmpty) {
                         hasConfirmedEmptyHistoryLatch.set(true)
+                        _continueWatchingShelfState.value = emptyList()
+                    } else if (shelfSnap.isNotEmpty()) {
+                        _continueWatchingShelfState.value = shelfSnap
                     }
                     playbackHistoryManager.syncFromCloud()
                 }
@@ -2437,16 +2815,32 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             driveWatchHistorySync.invalidateCache()
             AndroidWatchHistoryManager.clearInMemory(getApplication())
             DriveWatchlistSync.getInstance(getApplication()).invalidateCache()
+            DriveSequenceSync.getInstance(getApplication()).invalidateCache()
             WatchlistManager.clearAll(getApplication())
-            viewModelScope.launch {
+            viewModelScope.launch(Dispatchers.IO) {
+                SequenceManager.reloadForActiveProfile(getApplication())
                 catalogCacheManager.clearCache()
             }
             _moviesState.value = emptyList()
             _moviesList.value = emptyList()
             _seriesState.value = emptyList()
+            MediaArtworkResolver.clearProvenanceCache()
+            isLocalBootHydrated.set(false)
+            hasStartedBootBackgroundSync.set(false)
             hasResolvedContinueWatchingLatch.set(false)
             hasConfirmedEmptyHistoryLatch.set(false)
             _heroSlotState.value = HeroSlotState.Resolving
+            _continueWatchingShelfState.value = emptyList()
+            synchronized(tabHistoryLock) {
+                tabHistoryStack.clear()
+                _canNavigateBackInApp.value = false
+            }
+            watchlistFuzzyMatchMemo.clear()
+            _watchlistSnapshot.value = WatchlistScreenSnapshot(
+                isLoading = false,
+                items = emptyList(),
+                totalSavedCount = 0
+            )
             _isInitialLoading.value = false
             _uiState.update {
                 it.copy(
@@ -3026,6 +3420,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         driveWatchHistorySync.pullFromCloudIfNeeded(force = forceSync)
         viewModelScope.launch(Dispatchers.IO) {
             DriveWatchlistSync.getInstance(getApplication()).syncBidirectional(force = false)
+            DriveSequenceSync.getInstance(getApplication()).syncBidirectional(force = forceSync)
             reconcileWatchedMoviesToWatchlistAsync()
         }
         catalogLoadingJob?.cancel()
@@ -3359,8 +3754,47 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         refreshCatalog(forceSync = true)
     }
 
+    private fun pushTabHistory(previousTab: NavigationTab, previousFilter: String) {
+        synchronized(tabHistoryLock) {
+            val entry = previousTab to previousFilter
+            if (tabHistoryStack.lastOrNull() != entry) {
+                if (tabHistoryStack.size >= 50) {
+                    tabHistoryStack.removeFirst()
+                }
+                tabHistoryStack.addLast(entry)
+            }
+            _canNavigateBackInApp.value = tabHistoryStack.isNotEmpty()
+        }
+    }
+
+    /**
+     * Pops the most recent (tab, filter) destination from [tabHistoryStack] and restores it
+     * without recording a new history entry.
+     */
+    fun popTabHistory(): Boolean {
+        val previous = synchronized(tabHistoryLock) {
+            val popped = if (tabHistoryStack.isNotEmpty()) tabHistoryStack.removeLast() else null
+            _canNavigateBackInApp.value = tabHistoryStack.isNotEmpty()
+            popped
+        } ?: return false
+
+        val (prevTab, prevFilter) = previous
+        val currentState = _uiState.value
+        _uiState.update {
+            it.copy(
+                currentTab = prevTab,
+                selectedFilter = prevFilter,
+                filteredVideos = applyFilterAndSearch(currentState.moviesList, prevFilter, currentState.searchQuery)
+            )
+        }
+        return true
+    }
+
     fun selectFilter(filter: String) {
         val currentState = _uiState.value
+        if (currentState.selectedFilter != filter) {
+            pushTabHistory(currentState.currentTab, currentState.selectedFilter)
+        }
         _uiState.update {
             it.copy(
                 selectedFilter = filter,
@@ -3397,6 +3831,10 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: NavigationTab) {
+        val currentState = _uiState.value
+        if (currentState.currentTab != tab) {
+            pushTabHistory(currentState.currentTab, currentState.selectedFilter)
+        }
         _uiState.update { it.copy(currentTab = tab) }
     }
 
@@ -3551,8 +3989,6 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
-        stopAndReleaseCurrentPlayer()
-        vlcPlayerManager.release()
     }
 }
 

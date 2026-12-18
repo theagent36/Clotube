@@ -3,12 +3,14 @@ package com.clotube.app.ui.screens
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -21,9 +23,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.viewModelScope
+import com.clotube.app.data.AppSettingsPreferences
+import com.clotube.app.data.SequenceManager
 import com.clotube.app.model.VideoItem
 import com.clotube.app.ui.components.ClotubeVideoPlayer
-import com.clotube.app.ui.components.safeCall
 import com.clotube.app.viewmodel.VideoViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,19 +46,26 @@ fun NativeVideoPlayerScreen(
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    val movie = remember(fileId) {
-        viewModel.getMovieById(fileId) ?: if (fileId.isNotBlank()) {
-            VideoItem(id = fileId, title = "Movie")
+    var activeFileId by remember(fileId) { mutableStateOf(fileId) }
+
+    val movie = remember(activeFileId) {
+        viewModel.getMovieById(activeFileId) ?: if (activeFileId.isNotBlank()) {
+            VideoItem(id = activeFileId, title = "Movie")
         } else null
     }
     val movieTitle = remember(movie) {
         movie?.title?.ifBlank { null } ?: movie?.displayTitle?.ifBlank { null } ?: "Movie"
     }
-    var resumePositionMs by remember(fileId) { mutableLongStateOf(0L) }
-    var isReadyToPlay by remember(fileId) { mutableStateOf(false) }
-    var lastValidPositionMs by remember(fileId) { mutableLongStateOf(0L) }
-    var lastValidDurationMs by remember(fileId) { mutableLongStateOf(movie?.durationMs ?: 0L) }
-    var hasCommittedCompletion by remember(fileId) { mutableStateOf(false) }
+    val sequences by viewModel.sequencesState.collectAsState()
+    val nextSequenceMatch = remember(activeFileId, movieTitle, sequences) {
+        SequenceManager.findNextInAnySequence(context, activeFileId, movieTitle)
+    }
+
+    var resumePositionMs by remember(activeFileId) { mutableLongStateOf(0L) }
+    var isReadyToPlay by remember(activeFileId) { mutableStateOf(false) }
+    var lastValidPositionMs by remember(activeFileId) { mutableLongStateOf(0L) }
+    var lastValidDurationMs by remember(activeFileId) { mutableLongStateOf(movie?.durationMs ?: 0L) }
+    var hasCommittedCompletion by remember(activeFileId) { mutableStateOf(false) }
 
     val toggleFullscreen: () -> Unit = {
         activity?.let { act ->
@@ -68,8 +78,8 @@ fun NativeVideoPlayerScreen(
     }
 
     // 1. Resolve resume position from DataStore before mounting player
-    LaunchedEffect(fileId) {
-        if (fileId.isBlank()) {
+    LaunchedEffect(activeFileId) {
+        if (activeFileId.isBlank()) {
             onNavigateBack()
             return@LaunchedEffect
         }
@@ -77,9 +87,14 @@ fun NativeVideoPlayerScreen(
             viewModel.stopAndReleaseCurrentPlayer()
         } catch (_: Throwable) {}
 
-        resumePositionMs = try {
-            viewModel.playbackHistoryManager.getResumePosition(fileId)
-        } catch (_: Throwable) {
+        val settings = AppSettingsPreferences.getSnapshot(context)
+        resumePositionMs = if (settings.resumePlayback) {
+            try {
+                viewModel.playbackHistoryManager.getResumePosition(activeFileId)
+            } catch (_: Throwable) {
+                0L
+            }
+        } else {
             0L
         }
         if (resumePositionMs > 0L) {
@@ -89,16 +104,16 @@ fun NativeVideoPlayerScreen(
         val movieThumb = movie?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: movie?.fallbackThumbnailUrl
         val knownDurationMs = maxOf(
             movie?.durationMs ?: 0L,
-            viewModel.playbackHistoryManager.getProgressSync(fileId)?.durationMs ?: 0L
+            viewModel.playbackHistoryManager.getProgressSync(activeFileId)?.durationMs ?: 0L
         )
         if (knownDurationMs > 0L) {
             lastValidDurationMs = maxOf(lastValidDurationMs, knownDurationMs)
         }
 
-        if (knownDurationMs > 1000L && resumePositionMs > 1000L && resumePositionMs < (knownDurationMs * 0.90f)) {
+        if (settings.resumePlayback && knownDurationMs > 1000L && resumePositionMs > 1000L && resumePositionMs < (knownDurationMs * 0.90f)) {
             try {
                 viewModel.playbackHistoryManager.saveMoviePlaybackState(
-                    fileId = fileId,
+                    fileId = activeFileId,
                     title = movieTitle,
                     positionMs = resumePositionMs,
                     durationMs = knownDurationMs,
@@ -107,48 +122,12 @@ fun NativeVideoPlayerScreen(
             } catch (_: Throwable) {}
         }
 
-        viewModel.prepareAndPlayMovie(fileId, resumePositionMs)
         isReadyToPlay = true
     }
 
-    // 2. Periodic progress ticker while playing (strictly guarded with safeCall)
-    LaunchedEffect(isReadyToPlay, fileId) {
-        if (!isReadyToPlay) return@LaunchedEffect
-        while (isActive) {
-            delay(4000L)
-            val player = viewModel.playerOrNull
-            val playing = player.safeCall(false) { isPlaying }
-            if (playing) {
-                val pos = player.safeCall(0L) { time }
-                val nativeLen = player.safeCall(0L) { length }
-                if (pos > 0L) lastValidPositionMs = pos
-                if (nativeLen > 0L) lastValidDurationMs = maxOf(lastValidDurationMs, nativeLen)
-                val dur = if (nativeLen > 0L) nativeLen else lastValidDurationMs.coerceAtLeast(movie?.durationMs ?: 0L)
-                if (pos > 1000L && dur > 0L) {
-                    val movieThumb = movie?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: movie?.fallbackThumbnailUrl
-                    try {
-                        viewModel.playbackHistoryManager.saveMoviePlaybackState(
-                            fileId = fileId,
-                            title = movieTitle,
-                            positionMs = pos,
-                            durationMs = dur,
-                            thumbnailUrl = movieThumb
-                        )
-                        if (pos >= (dur * 0.90f)) {
-                            hasCommittedCompletion = true
-                        }
-                    } catch (_: Throwable) {}
-                }
-            }
-        }
-    }
-
     fun persistProgressAndStop() {
-        val player = viewModel.playerOrNull
-        val currentPos = player.safeCall(0L) { time }
-        val currentDur = player.safeCall(0L) { length }
-        val finalPos = currentPos.takeIf { it > 0L } ?: lastValidPositionMs
-        val finalDur = currentDur.takeIf { it > 0L } ?: lastValidDurationMs.coerceAtLeast(movie?.durationMs ?: 0L)
+        val finalPos = lastValidPositionMs
+        val finalDur = lastValidDurationMs.coerceAtLeast(movie?.durationMs ?: 0L)
         if (finalPos > 0L) lastValidPositionMs = finalPos
         if (finalDur > 0L) lastValidDurationMs = maxOf(lastValidDurationMs, finalDur)
 
@@ -159,7 +138,7 @@ fun NativeVideoPlayerScreen(
                 CoroutineScope(Dispatchers.IO + NonCancellable).launch {
                     try {
                         viewModel.playbackHistoryManager.markCompleted(
-                            fileId = fileId,
+                            fileId = activeFileId,
                             title = movieTitle,
                             durationMs = finalDur,
                             isSeries = false,
@@ -173,7 +152,7 @@ fun NativeVideoPlayerScreen(
             CoroutineScope(Dispatchers.IO + NonCancellable).launch {
                 try {
                     viewModel.playbackHistoryManager.saveMoviePlaybackState(
-                        fileId = fileId,
+                        fileId = activeFileId,
                         title = movieTitle,
                         positionMs = finalPos,
                         durationMs = finalDur,
@@ -193,7 +172,7 @@ fun NativeVideoPlayerScreen(
     }
 
     // 3. Save progress on back navigation / disposal safely
-    DisposableEffect(fileId) {
+    DisposableEffect(activeFileId) {
         onDispose {
             persistProgressAndStop()
         }
@@ -223,6 +202,20 @@ fun NativeVideoPlayerScreen(
             movie = movie,
             viewModel = viewModel,
             startPositionMs = resumePositionMs,
+            nextSequenceMatch = nextSequenceMatch,
+            onPlaySequenceNext = { nextStep ->
+                if (nextStep.driveFileId.isNotBlank()) {
+                    persistProgressAndStop()
+                    isReadyToPlay = false
+                    activeFileId = nextStep.driveFileId
+                } else {
+                    Toast.makeText(
+                        context,
+                        "${nextStep.title} is not in Drive yet",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
             onClosePlayer = {
                 if (isLandscape) {
                     activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT

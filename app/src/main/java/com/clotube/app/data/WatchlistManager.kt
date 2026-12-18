@@ -12,7 +12,18 @@ import com.clotube.app.model.WatchlistMediaType
 import com.clotube.app.model.WatchlistPayload
 import com.clotube.app.model.WatchlistStatus
 import com.google.android.gms.auth.api.signin.GoogleSignIn
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -39,7 +50,33 @@ object WatchlistManager {
     @Volatile
     private var currentlyLoadedEmail: String? = null
 
+    @Volatile
+    private var volatileLoadedEmail: String? = null
+
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val diskPersistMutex = Mutex()
+    private val writeLock = Any()
+
+    @Volatile
+    private var coalescedPersistJob: Job? = null
+
+    private val normalizedTitleMemo = ConcurrentHashMap<String, String>()
+
+    private val WORD_ALNUM_REGEX = Regex("""\b[A-Za-z0-9]+\b""")
+    private val VIDEO_EXT_REGEX = Regex("""\.(mkv|mp4|avi|mov|webm|flv|wmv|m4v|ts)$""", RegexOption.IGNORE_CASE)
+    private val BRACKET_TAG_REGEX = Regex("""\[.*?\]|\(.*?\)|<.*?>|\{.*?\}""", RegexOption.IGNORE_CASE)
+    private val NORMALIZE_NOISE_REGEX = Regex(
+        """(?i)\b(2160p|1080p|720p|480p|360p|4k|uhd|fhd|hd|sd|hdr|hdr10|hdr10\+|dv|dolby|vision|imax|web-?dl|web-?rip|blu-?ray|brrip|bdrip|hdrip|dvdrip|hdcam|camrip|predvd|remux|repack|proper|x264|x265|h264|h265|hevc|avc|av1|10bit|8bit|aac|ac3|eac3|ddp?5\s*1|dd5\s*1|dts|truehd|atmos|5\s*1|7\s*1|2\s*0|esub|esubs|hc|hardcoded|subbed|dubbed|hindi|english|tamil|telugu|malayalam|kannada|bengali|punjabi|dual\s*audio|multi\s*audio|full\s*movie|movies?|bollywood|hollywood|unrated|extended|remastered|directors?\s*cut|(?:special|theatrical|extended|ultimate|collector'?s?|anniversary|complete|remastered)\s*(?:edition|cut|version)|edition|theatrical)\b"""
+    )
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val TRAILING_YEAR_REGEX = Regex("""(?<=\S)\s+(?:19[2-9]\d|20[0-3]\d)$""")
+    private val ROMAN_VI_REGEX = Regex("""\bvi\b""", RegexOption.IGNORE_CASE)
+    private val ROMAN_V_REGEX = Regex("""\bv\b""", RegexOption.IGNORE_CASE)
+    private val ROMAN_IV_REGEX = Regex("""\biv\b""", RegexOption.IGNORE_CASE)
+    private val ROMAN_III_REGEX = Regex("""\biii\b""", RegexOption.IGNORE_CASE)
+    private val ROMAN_II_REGEX = Regex("""\bii\b""", RegexOption.IGNORE_CASE)
+    private val IMDB_ID_REGEX = Regex("^tt\\d+$")
 
     private fun notifyRevisionChanged() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -52,19 +89,60 @@ object WatchlistManager {
     }
 
     /**
+     * Converts embedded alphanumeric leetspeak inside words (e.g., `se7en` -> `seven`,
+     * `m3gan` -> `megan`, `fant4stic` -> `fantastic`) while preserving standalone numbers
+     * (`2`, `1917`, `2049`).
+     */
+    fun normalizeLeetspeak(input: String): String {
+        if (input.isBlank()) return input
+        return WORD_ALNUM_REGEX.replace(input) { match ->
+            val token = match.value
+            if (token.equals("se7en", ignoreCase = true)) {
+                return@replace if (token[0].isUpperCase()) "Seven" else "seven"
+            }
+            if (token.none { it.isLetter() }) {
+                return@replace token
+            }
+            val sb = StringBuilder(token.length)
+            for (i in token.indices) {
+                val ch = token[i]
+                val prevIsLetter = i > 0 && (token[i - 1].isLetter() || sb[i - 1].isLetter())
+                val nextIsLetter = i + 1 < token.length && token[i + 1].isLetter()
+                val mapped = if (prevIsLetter || nextIsLetter) {
+                    when (ch) {
+                        '0' -> 'o'
+                        '1' -> 'i'
+                        '3' -> 'e'
+                        '4' -> 'a'
+                        '5' -> 's'
+                        '7' -> 't'
+                        else -> ch
+                    }
+                } else {
+                    ch
+                }
+                sb.append(mapped)
+            }
+            sb.toString()
+        }
+    }
+
+    /**
      * Normalizes video and series titles by removing file extensions, bracketed tags,
-     * resolutions, video codecs, and release suffixes so cross-device catalog matching succeeds.
+     * resolutions, video codecs, and release suffixes, and normalizing leetspeak and
+     * Roman numerals (`ii..vi -> 2..6`) so cross-device catalog matching succeeds.
      */
     fun normalizeTitle(rawTitle: String): String {
         if (rawTitle.isBlank()) return ""
+        normalizedTitleMemo[rawTitle]?.let { return it }
 
         var title = rawTitle.trim()
 
         // 1. Strip common video extensions
-        title = title.replace(Regex("""\.(mkv|mp4|avi|mov|webm|flv|wmv|m4v|ts)$""", RegexOption.IGNORE_CASE), "")
+        title = title.replace(VIDEO_EXT_REGEX, "")
 
         // 2. Strip bracketed or parenthesized tags (e.g. [1080p], (2022), [BluRay], <...>, {...}, etc.)
-        title = title.replace(Regex("""\[.*?\]|\(.*?\)|<.*?>|\{.*?\}""", RegexOption.IGNORE_CASE), " ")
+        title = title.replace(BRACKET_TAG_REGEX, " ")
 
         // 3. Replace punctuation, quotes, and separator characters with spaces
         title = title.replace('.', ' ')
@@ -82,21 +160,36 @@ object WatchlistManager {
             .replace('/', ' ')
             .replace('\\', ' ')
 
-        // 4. Strip noise tokens (resolutions, formats, sources, codecs, audio, languages, years 1920..2039, tags)
-        val noiseRegex = Regex(
-            """(?i)\b(19[2-9]\d|20[0-3]\d|2160p|1080p|720p|480p|360p|4k|uhd|fhd|hd|sd|hdr|hdr10|hdr10\+|dv|dolby|vision|imax|web-?dl|web-?rip|blu-?ray|brrip|bdrip|hdrip|dvdrip|hdcam|camrip|predvd|remux|repack|proper|x264|x265|h264|h265|hevc|avc|av1|10bit|8bit|aac|ac3|eac3|ddp?5\s*1|dd5\s*1|dts|truehd|atmos|5\s*1|7\s*1|2\s*0|esub|esubs|hc|hardcoded|subbed|dubbed|hindi|english|tamil|telugu|malayalam|kannada|bengali|punjabi|dual\s*audio|multi\s*audio|full\s*movie|movies?|bollywood|hollywood|unrated|extended|remastered|directors?\s*cut)\b"""
-        )
-        title = title.replace(noiseRegex, " ")
+        // 4. Strip noise tokens (resolutions, formats, sources, codecs, audio, languages, tags)
+        title = title.replace(NORMALIZE_NOISE_REGEX, " ")
 
-        // 5. Lowercase and normalize common vowel doubling / transliteration variations
+        // 5. Collapse whitespace and strip trailing standalone release years (preserving standalone titles like "1917" or "2049")
+        title = title.replace(WHITESPACE_REGEX, " ").trim()
+        title = title.replace(TRAILING_YEAR_REGEX, "")
+
+        // 6. Convert embedded alphanumeric leetspeak inside words
+        title = normalizeLeetspeak(title)
+
+        // 7. Convert word-boundary Roman numerals (ii..vi -> 2..6)
+        title = title
+            .replace(ROMAN_VI_REGEX, "6")
+            .replace(ROMAN_V_REGEX, "5")
+            .replace(ROMAN_IV_REGEX, "4")
+            .replace(ROMAN_III_REGEX, "3")
+            .replace(ROMAN_II_REGEX, "2")
+
+        // 8. Lowercase, normalize vowel doubling (excluding "ii" so Roman numerals are never corrupted), and collapse whitespace
         title = title.lowercase()
-            .replace("ii", "i")
             .replace("aa", "a")
             .replace("ee", "i")
             .replace("oo", "u")
 
-        // 6. Collapse consecutive whitespace, and trim
-        return title.replace(Regex("""\s+"""), " ").trim()
+        val normalized = title.replace(WHITESPACE_REGEX, " ").trim()
+        if (normalizedTitleMemo.size > 4096) {
+            normalizedTitleMemo.clear()
+        }
+        normalizedTitleMemo[rawTitle] = normalized
+        return normalized
     }
 
     /**
@@ -135,20 +228,22 @@ object WatchlistManager {
         return norm.ifBlank { id.trim() }
     }
 
-    private val UUID_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    private val UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
     /**
-     * Returns true when [id] is a temporary external catalog identifier (TMDB/IMDb/Cinemeta/UUID)
+     * Returns true when [id] is a temporary external catalog identifier (TMDB/IMDb/Cinemeta/custom/UUID)
      * rather than a canonical Google Drive fileId/folderId.
      */
     fun isTemporaryExternalId(id: String): Boolean {
-        val trimmed = id.trim().lowercase()
+        val trimmed = id.trim()
         if (trimmed.isBlank()) return true
-        return trimmed.startsWith("tmdb_") ||
-            trimmed.startsWith("imdb_") ||
-            trimmed.startsWith("cinemeta_") ||
-            trimmed.startsWith("ext_") ||
-            trimmed.matches(Regex("^tt\\d+$")) ||
+        val lower = trimmed.lowercase()
+        return lower.startsWith("tmdb_") ||
+            lower.startsWith("imdb_") ||
+            lower.startsWith("cinemeta_") ||
+            lower.startsWith("ext_") ||
+            lower.startsWith("custom_") ||
+            lower.matches(IMDB_ID_REGEX) ||
             UUID_REGEX.matches(trimmed)
     }
 
@@ -256,6 +351,7 @@ object WatchlistManager {
      */
     @Synchronized
     fun reloadProfile(context: Context, email: String? = null) {
+        volatileLoadedEmail = null
         currentlyLoadedEmail = null
         memoryCache.clear()
         ensureLoaded(context, email)
@@ -266,6 +362,7 @@ object WatchlistManager {
      */
     @Synchronized
     fun clearInMemoryCache() {
+        volatileLoadedEmail = null
         memoryCache.clear()
         currentlyLoadedEmail = null
         notifyRevisionChanged()
@@ -280,85 +377,187 @@ object WatchlistManager {
     /**
      * Ensures that the local profile JSON has been loaded into [memoryCache].
      */
-    @Synchronized
     fun ensureLoaded(context: Context, email: String? = null) {
         val resolvedEmail = resolveActiveEmail(context, email)
-        if (currentlyLoadedEmail == resolvedEmail && memoryCache.isNotEmpty()) {
+        if (volatileLoadedEmail == resolvedEmail && currentlyLoadedEmail == resolvedEmail) {
             return
         }
+        synchronized(this) {
+            if (volatileLoadedEmail == resolvedEmail && currentlyLoadedEmail == resolvedEmail) {
+                return
+            }
 
-        memoryCache.clear()
-        currentlyLoadedEmail = resolvedEmail
+            memoryCache.clear()
+            currentlyLoadedEmail = resolvedEmail
 
-        var didDeduplicate = false
-        val file = getFile(context, resolvedEmail)
-        if (file.exists() && file.length() > 0) {
-            try {
-                val rawJson = file.readText(Charsets.UTF_8)
-                val payload = WatchlistPayload.fromJsonString(rawJson)
-                for (item in payload.items) {
-                    val key = canonicalKey(item.id, item.title)
-                    val existing = memoryCache[key]
-                    if (existing == null) {
-                        // Check if any existing item has the same normalized title under a different key
-                        val altEntry = memoryCache.entries.firstOrNull { (_, v) ->
-                            canonicalKey(v.id, v.title) == key
-                        }
-                        if (altEntry != null) {
-                            val merged = mergeDuplicateEntries(altEntry.value, item)
-                            memoryCache.remove(altEntry.key)
-                            memoryCache[key] = merged
-                            didDeduplicate = true
-                        } else {
-                            memoryCache[key] = item.copy(normalizedTitle = key)
-                        }
-                    } else {
-                        // Both exist for this canonical key
-                        if (!existing.isDeleted && !item.isDeleted) {
-                            memoryCache[key] = mergeDuplicateEntries(existing, item)
-                            didDeduplicate = true
-                        } else {
-                            // Keep newer updatedAt
-                            if (item.updatedAt > existing.updatedAt) {
+            var didDeduplicate = false
+            val file = getFile(context, resolvedEmail)
+            if (file.exists() && file.length() > 0) {
+                try {
+                    val rawJson = file.readText(Charsets.UTF_8)
+                    val payload = WatchlistPayload.fromJsonString(rawJson)
+                    for (item in payload.items) {
+                        val key = canonicalKey(item.id, item.title)
+                        val existing = memoryCache[key]
+                        if (existing == null) {
+                            // Check if any existing item has the same normalized title under a different key
+                            val altEntry = memoryCache.entries.firstOrNull { (_, v) ->
+                                canonicalKey(v.id, v.title) == key
+                            }
+                            if (altEntry != null) {
+                                val merged = mergeDuplicateEntries(altEntry.value, item)
+                                memoryCache.remove(altEntry.key)
+                                memoryCache[key] = merged
+                                didDeduplicate = true
+                            } else {
+                                if (item.normalizedTitle != key) {
+                                    didDeduplicate = true
+                                }
                                 memoryCache[key] = item.copy(normalizedTitle = key)
                             }
-                            didDeduplicate = true
+                        } else {
+                            // Both exist for this canonical key
+                            if (!existing.isDeleted && !item.isDeleted) {
+                                memoryCache[key] = mergeDuplicateEntries(existing, item)
+                                didDeduplicate = true
+                            } else {
+                                // Keep newer updatedAt
+                                if (item.updatedAt > existing.updatedAt) {
+                                    memoryCache[key] = item.copy(normalizedTitle = key)
+                                }
+                                didDeduplicate = true
+                            }
                         }
                     }
+                    Log.d(TAG, "Loaded ${memoryCache.size} watchlist entries for profile '$resolvedEmail' (deduplicated=$didDeduplicate)")
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to load watchlist from disk: ${e.message}", e)
                 }
-                Log.d(TAG, "Loaded ${memoryCache.size} watchlist entries for profile '$resolvedEmail' (deduplicated=$didDeduplicate)")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to load watchlist from disk: ${e.message}", e)
             }
-        }
 
-        if (didDeduplicate) {
-            persistToDisk(context)
-            try {
-                DriveWatchlistSync.getInstance(context).enqueuePush()
-            } catch (_: Exception) {}
-        }
+            volatileLoadedEmail = resolvedEmail
 
-        notifyRevisionChanged()
+            if (didDeduplicate) {
+                persistToDisk(context)
+                try {
+                    DriveWatchlistSync.getInstance(context).enqueuePush()
+                } catch (_: Exception) {}
+            }
+
+            notifyRevisionChanged()
+        }
     }
 
     /**
-     * Persists current [memoryCache] to local profile storage.
+     * Persists current [memoryCache] atomically to local profile storage.
+     * On the Main Thread, coalesces rapid writes onto [Dispatchers.IO] (150ms) so UI frames never block.
      */
-    @Synchronized
     private fun persistToDisk(context: Context) {
+        val appCtx = context.applicationContext
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            synchronized(writeLock) {
+                coalescedPersistJob?.cancel()
+                coalescedPersistJob = ioScope.launch {
+                    delay(150L)
+                    persistToDiskInternal(appCtx)
+                }
+            }
+        } else {
+            synchronized(writeLock) {
+                coalescedPersistJob?.cancel()
+                coalescedPersistJob = null
+            }
+            runBlocking {
+                persistToDiskInternal(appCtx)
+            }
+        }
+    }
+
+    private suspend fun persistToDiskInternal(context: Context) {
+        diskPersistMutex.withLock {
+            writeMemoryCacheToDiskLocked(context)
+        }
+    }
+
+    private fun writeMemoryCacheToDiskLocked(context: Context) {
         try {
             val email = currentlyLoadedEmail?.takeIf { it.isNotBlank() } ?: resolveActiveEmail(context)
             val file = getFile(context, email)
+            val parent = file.parentFile
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs()
+            }
             val payload = WatchlistPayload(
                 version = 1,
                 updatedAt = System.currentTimeMillis(),
                 items = memoryCache.values.toList()
-            )
-            file.writeText(payload.toJsonString(), Charsets.UTF_8)
+            ).toJsonString()
+            val tmp = File(parent, "$FILE_NAME.tmp")
+            tmp.writeText(payload, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                if (file.exists()) file.delete()
+                if (!tmp.renameTo(file)) {
+                    file.writeText(payload, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to save watchlist to disk: ${e.message}", e)
         }
+    }
+
+    /**
+     * Atomically populates blank [WatchlistEntry.posterUrl] values in [memoryCache] for a batch
+     * of keys, writing `clotube_watchlist.json` once and incrementing [watchlistRevision] at most once.
+     */
+    suspend fun batchUpdatePosters(
+        context: Context,
+        posterUpdatesByNormalizedTitle: Map<String, String>
+    ): Int = withContext(Dispatchers.IO) {
+        if (posterUpdatesByNormalizedTitle.isEmpty()) return@withContext 0
+        val appCtx = context.applicationContext
+        var updatedCount = 0
+        diskPersistMutex.withLock {
+            // Build O(1) lookup index once across active cache keys, IDs, and normalized titles
+            val keysByAlias = HashMap<String, MutableList<String>>(memoryCache.size * 2)
+            for ((k, v) in memoryCache) {
+                if (v.isDeleted) continue
+                keysByAlias.getOrPut(k) { ArrayList(1) }.add(k)
+                val norm = normalizeTitle(v.title)
+                if (norm.isNotBlank() && norm != k) {
+                    keysByAlias.getOrPut(norm) { ArrayList(1) }.add(k)
+                }
+                if (v.id.isNotBlank()) {
+                    keysByAlias.getOrPut(v.id.trim()) { ArrayList(1) }.add(k)
+                }
+            }
+
+            for ((rawKey, rawPosterUrl) in posterUpdatesByNormalizedTitle) {
+                val cleanPoster = rawPosterUrl.trim()
+                if (cleanPoster.isBlank()) continue
+
+                val key = rawKey.trim()
+                val targetKeys = keysByAlias[key]
+                    ?: keysByAlias[normalizeTitle(key)]
+                    ?: continue
+
+                for (cacheKey in targetKeys) {
+                    val current = memoryCache[cacheKey]
+                    if (current != null && !current.isDeleted && current.posterUrl.isBlank()) {
+                        memoryCache[cacheKey] = current.copy(posterUrl = cleanPoster)
+                        updatedCount++
+                    }
+                }
+            }
+
+            if (updatedCount > 0) {
+                writeMemoryCacheToDiskLocked(appCtx)
+            }
+        }
+        if (updatedCount > 0) {
+            notifyRevisionChanged()
+        }
+        updatedCount
     }
 
     /**
@@ -493,6 +692,148 @@ object WatchlistManager {
     }
 
     /**
+     * Adds an off-Drive custom title to the watchlist (or updates an existing active entry
+     * sharing the same normalized title and media type).
+     */
+    suspend fun addCustomTitle(
+        context: Context,
+        title: String,
+        mediaType: WatchlistMediaType,
+        status: WatchlistStatus = WatchlistStatus.WATCH_LATER,
+        year: String = "",
+        genre: String = ""
+    ): WatchlistEntry = withContext(Dispatchers.IO) {
+        addCustomTitleSync(context, title, mediaType, status, year, genre)
+    }
+
+    @Synchronized
+    private fun addCustomTitleSync(
+        context: Context,
+        title: String,
+        mediaType: WatchlistMediaType,
+        status: WatchlistStatus,
+        year: String,
+        genre: String
+    ): WatchlistEntry {
+        ensureLoaded(context)
+        val cleanTitle = title.trim().ifBlank { "Untitled" }
+        val normTitle = normalizeTitle(cleanTitle)
+        val now = System.currentTimeMillis()
+
+        val existingEntry = memoryCache.entries.firstOrNull { (_, v) ->
+            !v.isDeleted &&
+                v.mediaType == mediaType &&
+                ((normTitle.isNotBlank() && (v.normalizedTitle == normTitle || normalizeTitle(v.title) == normTitle)) ||
+                    v.title.equals(cleanTitle, ignoreCase = true))
+        }
+
+        val resultEntry = if (existingEntry != null) {
+            val existing = existingEntry.value
+            val effectiveKey = normTitle.ifBlank { existingEntry.key }
+            val updated = existing.copy(
+                normalizedTitle = effectiveKey,
+                status = status,
+                year = year.trim().ifBlank { existing.year },
+                genre = genre.trim().ifBlank { existing.genre },
+                updatedAt = now,
+                isDeleted = false
+            )
+            if (existingEntry.key != effectiveKey) {
+                memoryCache.remove(existingEntry.key)
+            }
+            memoryCache[effectiveKey] = updated
+            updated
+        } else {
+            val customId = "custom_${UUID.randomUUID()}"
+            val effectiveKey = normTitle.ifBlank { customId }
+            val created = WatchlistEntry(
+                id = customId,
+                normalizedTitle = effectiveKey,
+                title = cleanTitle,
+                mediaType = mediaType,
+                status = status,
+                posterUrl = "",
+                backdropUrl = "",
+                year = year.trim(),
+                genre = genre.trim(),
+                addedAt = now,
+                updatedAt = now,
+                isDeleted = false
+            )
+            memoryCache[effectiveKey] = created
+            created
+        }
+
+        persistToDisk(context)
+        notifyRevisionChanged()
+        try {
+            DriveWatchlistSync.getInstance(context).enqueuePush()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not enqueue DriveWatchlistSync push after addCustomTitle: ${e.message}")
+        }
+        return resultEntry
+    }
+
+    /**
+     * Updates an existing active watchlist entry's title, media type, or status by [entryId].
+     */
+    suspend fun updateEntryById(
+        context: Context,
+        entryId: String,
+        newTitle: String? = null,
+        newMediaType: WatchlistMediaType? = null,
+        newStatus: WatchlistStatus? = null
+    ): WatchlistEntry? = withContext(Dispatchers.IO) {
+        updateEntryByIdSync(context, entryId, newTitle, newMediaType, newStatus)
+    }
+
+    @Synchronized
+    private fun updateEntryByIdSync(
+        context: Context,
+        entryId: String,
+        newTitle: String?,
+        newMediaType: WatchlistMediaType?,
+        newStatus: WatchlistStatus?
+    ): WatchlistEntry? {
+        ensureLoaded(context)
+        val safeId = entryId.trim()
+        if (safeId.isBlank()) return null
+
+        val normTarget = normalizeTitle(safeId)
+        val matched = memoryCache.entries.firstOrNull { (k, v) ->
+            !v.isDeleted && (
+                v.id == safeId ||
+                    k == safeId ||
+                    (normTarget.isNotBlank() && (v.normalizedTitle == normTarget || normalizeTitle(v.title) == normTarget))
+                )
+        } ?: return null
+
+        val existing = matched.value
+        val updatedTitle = newTitle?.trim()?.takeIf { it.isNotBlank() } ?: existing.title
+        val updatedNorm = normalizeTitle(updatedTitle).ifBlank { existing.id }
+        val updatedEntry = existing.copy(
+            title = updatedTitle,
+            normalizedTitle = updatedNorm,
+            mediaType = newMediaType ?: existing.mediaType,
+            status = newStatus ?: existing.status,
+            updatedAt = System.currentTimeMillis()
+        )
+
+        if (matched.key != updatedNorm) {
+            memoryCache.remove(matched.key)
+        }
+        memoryCache[updatedNorm] = updatedEntry
+        persistToDisk(context)
+        notifyRevisionChanged()
+        try {
+            DriveWatchlistSync.getInstance(context).enqueuePush()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not enqueue DriveWatchlistSync push after updateEntryById: ${e.message}")
+        }
+        return updatedEntry
+    }
+
+    /**
      * Quick toggle helper: switches between WATCH_LATER and UNWATCHED.
      */
     fun toggleWatchLater(
@@ -603,8 +944,10 @@ object WatchlistManager {
                     }
                     memoryCache[key] = merged
                 } else {
-                    // Last-Write-Wins: newer timestamp wins unconditionally
-                    if (remote.updatedAt > local.updatedAt) {
+                    // Last-Write-Wins: newer timestamp wins unconditionally (or tombstone on tie)
+                    if (remote.updatedAt > local.updatedAt ||
+                        (remote.updatedAt == local.updatedAt && remote.isDeleted && !local.isDeleted)
+                    ) {
                         val preferredId = pickPreferredId(remote.id, local.id)
                         if (existingKey != key) {
                             memoryCache.remove(existingKey)
@@ -627,6 +970,11 @@ object WatchlistManager {
 
         return modified
     }
+
+    /**
+     * Returns a snapshot of all cached watchlist entries (including deletion tombstones).
+     */
+    fun snapshotAllEntries(): List<WatchlistEntry> = memoryCache.values.toList()
 
     /**
      * Serializes current memory state into a full WatchlistPayload JSON string.
@@ -830,6 +1178,7 @@ object WatchlistManager {
      */
     @Synchronized
     fun clearAll(context: Context) {
+        volatileLoadedEmail = null
         memoryCache.clear()
         try {
             val email = currentlyLoadedEmail?.takeIf { it.isNotBlank() } ?: resolveActiveEmail(context)

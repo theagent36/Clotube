@@ -15,14 +15,14 @@ if (keystorePropertiesFile.exists()) {
 
 android {
     namespace = "com.clotube.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.clotube.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "4.4"
+        versionCode = 32
+        versionName = "4.6.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -77,7 +77,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = true
-            isShrinkResources = false
+            isShrinkResources = true
             isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -166,9 +166,16 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("androidx.work:work-runtime-ktx:2.9.1")
 
-    // LibVLC Native Player Engine
-    implementation("org.videolan.android:libvlc-all:3.6.0")
+    // Media Support
     implementation("androidx.media:media:1.7.0")
+
+    // Media3 & NextLib FFmpeg Extension
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
+    implementation("androidx.media3:media3-datasource-okhttp:1.11.1")
+    implementation("androidx.media3:media3-database:1.11.1")
+    implementation("androidx.media3:media3-ui:1.11.1")
+    implementation("io.github.anilbeesetti:nextlib-media3ext:1.11.1-0.19.0")
 
     // Network & Image Loading
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -197,4 +204,8 @@ dependencies {
 
 configurations.all {
     exclude(group = "com.google.guava", module = "listenablefuture")
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    exclude("**/androidx/media3/common/C.kt")
 }

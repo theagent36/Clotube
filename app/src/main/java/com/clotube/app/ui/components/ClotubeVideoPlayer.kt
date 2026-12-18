@@ -4,47 +4,121 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.RenderEffect
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
-import android.view.View
+import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.*
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.VolumeMute
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.ClosedCaptionOff
+import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Forward30
+import androidx.compose.material.icons.filled.Forward5
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Replay30
+import androidx.compose.material.icons.filled.Replay5
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -53,108 +127,114 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
-import com.clotube.app.util.triggerNavigationHaptic
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.zIndex
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.C as Media3C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlaybackException
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.SingleSampleMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import coil.compose.AsyncImage
+import com.clotube.app.ClotubeApp
+import com.clotube.app.R
 import com.clotube.app.auth.TokenRefreshProvider
+import com.clotube.app.data.AppSettingsPreferences
+import com.clotube.app.data.AppSettingsState
+import com.clotube.app.data.NextSequenceStepMatch
 import com.clotube.app.data.PlaybackTrackPreferences
+import com.clotube.app.data.SequenceStep
 import com.clotube.app.data.TrackPreferenceState
 import com.clotube.app.media.BluetoothAudioKeepAlive
 import com.clotube.app.media.ClotubeAudioFocusManager
+import com.clotube.app.media.ClotubeMedia3Factory
 import com.clotube.app.media.ClotubeMediaSessionManager
 import com.clotube.app.media.NetworkMonitor
 import com.clotube.app.media.PipPlaybackController
-import com.clotube.app.media.applyClotubeMediaOptions
 import com.clotube.app.model.Episode
+import com.clotube.app.model.ExternalSubtitleTrack
+import com.clotube.app.player.DriveMediaSourceFactory
+import com.clotube.app.ui.theme.AccentBlue
+import com.clotube.app.ui.theme.SurfaceBorder
+import com.clotube.app.ui.theme.SurfaceElevated
+import com.clotube.app.ui.theme.TextPrimary
+import com.clotube.app.ui.theme.TextSecondary
+import com.clotube.app.util.triggerNavigationHaptic
 import com.clotube.app.viewmodel.VideoViewModel
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderManager
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import org.videolan.libvlc.LibVLC
-import org.videolan.libvlc.Media
-import org.videolan.libvlc.MediaPlayer
-import org.videolan.libvlc.util.VLCVideoLayout
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
-inline fun <T> MediaPlayer?.safeCall(fallback: T, block: MediaPlayer.() -> T): T {
-    if (this == null) return fallback
-    return try {
-        if (!isReleased) block() else fallback
-    } catch (_: Throwable) {
-        fallback
-    }
-}
-
-// Defensive wrappers for all native LibVLC track queries
-val MediaPlayer?.safeSpuTrack: Int
-    get() = try {
-        if (this != null && !isReleased) spuTrack else -1
-    } catch (_: Throwable) {
-        -1
-    }
-
-val MediaPlayer?.safeAudioTrack: Int
-    get() = try {
-        if (this != null && !isReleased) audioTrack else -1
-    } catch (_: Throwable) {
-        -1
-    }
-
-val MediaPlayer?.safeSpuTracks: Array<MediaPlayer.TrackDescription>?
-    get() = try {
-        if (this != null && !isReleased) spuTracks else null
-    } catch (_: Throwable) {
-        null
-    }
-
-val MediaPlayer?.safeAudioTracks: Array<MediaPlayer.TrackDescription>?
-    get() = try {
-        if (this != null && !isReleased) audioTracks else null
-    } catch (_: Throwable) {
-        null
-    }
-
-fun MediaPlayer?.safeSetSpuTrack(trackId: Int) {
-    if (this == null || isReleased) return
-    try {
-        spuTrack = trackId
-    } catch (_: Throwable) {}
-}
-
-fun MediaPlayer?.safeSetAudioTrack(trackId: Int) {
-    if (this == null || isReleased) return
-    try {
-        audioTrack = trackId
-    } catch (_: Throwable) {}
-}
+// Media3 C track type / index constants (avoids shadowing by local androidx.media3.common.C stub)
+private const val MEDIA3_TRACK_TYPE_AUDIO = 1
+private const val MEDIA3_TRACK_TYPE_TEXT = 3
+private const val MEDIA3_INDEX_UNSET = -1
+private const val MEDIA3_SELECTION_FLAG_DEFAULT = 1
 
 @androidx.annotation.Keep
 data class TrackInfoItem(val id: Int, val name: String, val isSelected: Boolean)
+
+private data class Media3TrackOption(
+    val flatIndex: Int,
+    val mediaTrackGroup: TrackGroup,
+    val trackIndex: Int,
+    val name: String,
+    val language: String,
+    val id: String,
+    val isSelected: Boolean
+)
 
 fun calculateSafeSeekTargetMs(fraction: Float, totalDuration: Long): Long {
     if (totalDuration <= 0L) return 0L
@@ -163,33 +243,347 @@ fun calculateSafeSeekTargetMs(fraction: Float, totalDuration: Long): Long {
     return rawTargetMs.coerceIn(0L, maxSafeBoundaryMs)
 }
 
+private val SUPPORTED_LOCAL_SUB_EXTENSIONS = setOf("srt", "ass", "vtt", "sub", "ssa")
+private const val MAX_LOCAL_SUBTITLE_BYTES = 15L * 1024L * 1024L // 15 MB guard
+
+private data class LocalSubtitleFile(
+    val file: File,
+    val displayName: String,
+    val extension: String
+)
+
+private suspend fun stageLocalSubtitleFile(
+    context: Context,
+    uri: Uri
+): Result<LocalSubtitleFile> = withContext(Dispatchers.IO) {
+    runCatching {
+        val resolver = context.contentResolver
+        var resolvedName: String? = null
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) resolvedName = cursor.getString(idx)
+            }
+        }
+        val displayName = resolvedName?.trim()?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.trim()?.takeIf { it.isNotBlank() }
+            ?: "subtitle.srt"
+        val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext !in SUPPORTED_LOCAL_SUB_EXTENSIONS) {
+            throw IllegalArgumentException("Unsupported subtitle format")
+        }
+
+        val subDir = File(context.cacheDir, "external_subs").apply {
+            if (!exists()) mkdirs()
+        }
+        val sanitizedName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val destFile = File(subDir, sanitizedName)
+        if (destFile.exists()) destFile.delete()
+
+        val inputStream = resolver.openInputStream(uri)
+            ?: throw IllegalStateException("Unable to read selected subtitle file")
+        inputStream.use { input ->
+            FileOutputStream(destFile).use { output ->
+                val buffer = ByteArray(8192)
+                var totalRead = 0L
+                while (true) {
+                    val bytes = input.read(buffer)
+                    if (bytes <= 0) break
+                    totalRead += bytes
+                    if (totalRead > MAX_LOCAL_SUBTITLE_BYTES) {
+                        throw IllegalStateException("Selected file exceeds 15 MB limit")
+                    }
+                    output.write(buffer, 0, bytes)
+                }
+            }
+        }
+        LocalSubtitleFile(file = destFile, displayName = displayName, extension = ext)
+    }
+}
+
+private fun inferLocalSubtitleMimeType(ext: String): String = when (ext.lowercase(Locale.ROOT)) {
+    "vtt" -> MimeTypes.TEXT_VTT
+    "ass", "ssa" -> MimeTypes.TEXT_SSA
+    else -> MimeTypes.APPLICATION_SUBRIP
+}
+
+private fun inferSubtitleMimeType(sub: ExternalSubtitleTrack): String {
+    if (sub.mimeType.isNotBlank()) return sub.mimeType
+    val lowerName = sub.fileName.lowercase(Locale.ROOT)
+    return when {
+        lowerName.endsWith(".vtt") -> MimeTypes.TEXT_VTT
+        lowerName.endsWith(".ass") || lowerName.endsWith(".ssa") -> MimeTypes.TEXT_SSA
+        lowerName.endsWith(".ttml") || lowerName.endsWith(".xml") -> MimeTypes.APPLICATION_TTML
+        else -> MimeTypes.APPLICATION_SUBRIP
+    }
+}
+
+private fun buildMediaItemWithSubtitles(
+    mediaId: String,
+    uri: Uri,
+    externalSubtitles: List<ExternalSubtitleTrack>
+): MediaItem {
+    val builder = MediaItem.Builder()
+        .setMediaId(mediaId)
+        .setUri(uri)
+
+    val subtitleConfigs = externalSubtitles.mapNotNull { sub ->
+        val subUri = sub.streamUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+            ?: sub.fileId.takeIf { it.isNotBlank() }?.let { DriveMediaSourceFactory.buildDriveStreamUri(it) }
+            ?: return@mapNotNull null
+
+        MediaItem.SubtitleConfiguration.Builder(subUri)
+            .setMimeType(inferSubtitleMimeType(sub))
+            .setLanguage(sub.languageCode.takeIf { it.isNotBlank() })
+            .setLabel(sub.label.ifBlank { sub.fileName }.takeIf { it.isNotBlank() })
+            .setId(sub.fileId.takeIf { it.isNotBlank() })
+            .build()
+    }
+    if (subtitleConfigs.isNotEmpty()) {
+        builder.setSubtitleConfigurations(subtitleConfigs)
+    }
+    return builder.build()
+}
+
+@OptIn(UnstableApi::class)
+private fun extractMedia3Tracks(tracks: Tracks, trackType: Int): List<Media3TrackOption> {
+    val result = mutableListOf<Media3TrackOption>()
+    var flatIdx = 0
+    for (group in tracks.groups) {
+        if (group.type != trackType) continue
+        val mediaGroup = group.mediaTrackGroup
+        for (i in 0 until group.length) {
+            if (!group.isTrackSupported(i)) continue
+            val format = group.getTrackFormat(i)
+            val lang = format.language?.trim().orEmpty()
+            val label = format.label?.trim().orEmpty()
+            val id = format.id?.trim().orEmpty()
+            val langName = if (lang.isNotBlank() && !lang.equals("und", ignoreCase = true)) {
+                Locale.forLanguageTag(lang).getDisplayLanguage(Locale.ENGLISH).takeIf { it.isNotBlank() && !it.equals(lang, ignoreCase = true) }
+            } else null
+
+            val baseLabel = when {
+                label.isNotBlank() -> label
+                langName != null -> langName
+                lang.isNotBlank() && !lang.equals("und", ignoreCase = true) -> lang.uppercase(Locale.ROOT)
+                else -> "Track ${flatIdx + 1}"
+            }
+            val displayName = if (lang.isNotBlank() &&
+                !lang.equals("und", ignoreCase = true) &&
+                !baseLabel.contains(lang, ignoreCase = true)
+            ) {
+                "$baseLabel [$lang]"
+            } else {
+                baseLabel
+            }
+
+            result.add(
+                Media3TrackOption(
+                    flatIndex = flatIdx,
+                    mediaTrackGroup = mediaGroup,
+                    trackIndex = i,
+                    name = displayName,
+                    language = lang,
+                    id = id,
+                    isSelected = group.isTrackSelected(i)
+                )
+            )
+            flatIdx++
+        }
+    }
+    return result
+}
+
+private class EpisodeFallbackState {
+    var usedExtractorFallback by mutableStateOf(false)
+    var usedDecoderFallback by mutableStateOf(false)
+    var usedAuthRetry by mutableStateOf(false)
+
+    fun reset() {
+        usedExtractorFallback = false
+        usedDecoderFallback = false
+        usedAuthRetry = false
+    }
+}
+
+private fun ExoPlayer.safePositionMs(): Long {
+    val pos = currentPosition
+    return if (pos != Media3C.TIME_UNSET && pos >= 0L) pos else 0L
+}
+
+private fun ExoPlayer.safeDurationMs(): Long {
+    val dur = duration
+    return if (dur != Media3C.TIME_UNSET && dur > 0L) dur else 0L
+}
+
+private fun ExoPlayer.safeBufferedMs(): Long {
+    val buf = bufferedPosition
+    return if (buf != Media3C.TIME_UNSET && buf >= 0L) buf else 0L
+}
+
+@OptIn(UnstableApi::class)
+private fun buildConfiguredExoPlayer(
+    context: Context,
+    renderersFactory: NextRenderersFactory
+): ExoPlayer {
+    val bufferDepthMs = runCatching {
+        runBlocking(Dispatchers.IO) {
+            AppSettingsPreferences.getSnapshot(context).bufferDepthMs
+        }
+    }.getOrDefault(AppSettingsState().bufferDepthMs)
+    val bufferForPlaybackMs = bufferDepthMs.coerceIn(1_000, 10_000)
+    val bufferForPlaybackAfterRebufferMs = (bufferForPlaybackMs * 2).coerceIn(2_000, 15_000)
+    val minBufferMs = maxOf(15_000, bufferForPlaybackMs * 4)
+    val maxBufferMs = maxOf(60_000, bufferForPlaybackMs * 12)
+    val loadControl = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            minBufferMs,
+            maxBufferMs,
+            bufferForPlaybackMs,
+            bufferForPlaybackAfterRebufferMs
+        )
+        .setTargetBufferBytes(64 * 1024 * 1024)
+        .setPrioritizeTimeOverSizeThresholds(false)
+        .build()
+    return ExoPlayer.Builder(context.applicationContext, renderersFactory)
+        .setLoadControl(loadControl)
+        .setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        .setHandleAudioBecomingNoisy(true)
+        .build()
+}
+
+private fun matchesPreferredAudioLanguageCode(optionName: String, optionLang: String, targetCode: String): Boolean {
+    val normalizedTarget = targetCode.trim().lowercase()
+    if (normalizedTarget.isBlank() || normalizedTarget == AppSettingsState.AUDIO_AUTO) return false
+    val langToken = PlaybackTrackPreferences.normalizeLanguageToken(optionLang)
+    val nameToken = PlaybackTrackPreferences.normalizeLanguageToken(optionName)
+    val aliases = when (normalizedTarget) {
+        "en" -> setOf("en", "eng", "english")
+        "hi" -> setOf("hi", "hin", "hindi")
+        "bn" -> setOf("bn", "ben", "bengali", "bangla")
+        "te" -> setOf("te", "tel", "telugu")
+        "ta" -> setOf("ta", "tam", "tamil")
+        "ja" -> setOf("ja", "jpn", "japanese")
+        "ko" -> setOf("ko", "kor", "korean")
+        else -> setOf(normalizedTarget)
+    }
+    return aliases.any { alias ->
+        langToken == alias ||
+            langToken.startsWith("$alias-") ||
+            langToken.startsWith("${alias}_") ||
+            nameToken.split(' ', '-', '_', '(', ')', '[', ']', '/', ',').any { it == alias }
+    }
+}
+
 @Composable
 fun ClotubeVideoPlayer(
     episode: Episode?,
     movie: com.clotube.app.model.VideoItem?,
     viewModel: VideoViewModel,
     startPositionMs: Long = 0L,
-    onPlayerCreated: ((MediaPlayer) -> Unit)? = null,
     onClosePlayer: () -> Unit = {},
     onToggleFullscreen: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    nextSequenceMatch: NextSequenceStepMatch? = null,
+    onPlaySequenceNext: ((SequenceStep) -> Unit)? = null
 ) {
     if (movie != null) {
         val movieContext = LocalContext.current.applicationContext
         val movieTitle = movie.title.ifBlank { movie.displayTitle }.ifBlank { "Playing Movie" }
         val movieThumb = movie.thumbnailUrl.takeIf { it.isNotBlank() } ?: movie.fallbackThumbnailUrl.takeIf { it.isNotBlank() }
-        val activePlayer = remember(movie.id, viewModel) {
-            viewModel.vlcPlayerManager.getOrCreateMediaPlayer()
+        val downloadRepository = remember(movieContext) { com.clotube.app.data.DownloadRepository(movieContext) }
+        val fileSizeMap = remember { ConcurrentHashMap<String, Long>() }
+        SideEffect {
+            if (movie.sizeBytes >= 65_536L) {
+                fileSizeMap[movie.id] = movie.sizeBytes
+            }
         }
+
+        val okHttpClient = remember(viewModel) {
+            ClotubeMedia3Factory.buildStreamOkHttpClient(
+                tokenProvider = {
+                    ClotubeApp.cachedBearerToken?.takeIf { it.isNotBlank() }
+                        ?: runBlocking(Dispatchers.IO) {
+                            viewModel.tokenRefreshProvider.getValidAccessToken(false)
+                        }?.also { if (it.isNotBlank()) ClotubeApp.cachedBearerToken = it }
+                },
+                onTokenExpired = {
+                    runBlocking(Dispatchers.IO) {
+                        viewModel.tokenRefreshProvider.refreshAccessToken()
+                    }?.also { if (it.isNotBlank()) ClotubeApp.cachedBearerToken = it }
+                }
+            )
+        }
+        val dataSourceFactory = remember(movieContext, okHttpClient) {
+            ClotubeMedia3Factory.buildDriveDataSourceFactory(
+                context = movieContext,
+                okHttpClient = okHttpClient,
+                fileSizeLookup = { fileId -> fileSizeMap[fileId]?.takeIf { it > 0L } },
+                simpleCache = null
+            )
+        }
+        val decoderManager = remember { DecoderManager() }
+        val exoPlayer = remember(movieContext) {
+            val renderersFactory = NextRenderersFactory(movieContext)
+                .apply { setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON) }
+                .setDecoderManager(decoderManager)
+            buildConfiguredExoPlayer(
+                context = movieContext,
+                renderersFactory = renderersFactory
+            ).also { player ->
+                decoderManager.attach(player)
+            }
+        }
+
         var movieLastValidPosMs by remember(movie.id) { mutableLongStateOf(startPositionMs.coerceAtLeast(0L)) }
         var movieLastValidDurMs by remember(movie.id) { mutableLongStateOf(movie.durationMs.coerceAtLeast(0L)) }
         var hasMarkedMovieCompleted by remember(movie.id) { mutableStateOf(false) }
+
+        LaunchedEffect(movie.id, exoPlayer) {
+            while (isActive) {
+                delay(4000L)
+                if (!exoPlayer.isPlaying) continue
+                val pos = exoPlayer.safePositionMs()
+                val dur = exoPlayer.safeDurationMs().takeIf { it > 0L } ?: movieLastValidDurMs.coerceAtLeast(movie.durationMs)
+                if (pos > 0L) movieLastValidPosMs = pos
+                if (dur > 0L) movieLastValidDurMs = maxOf(movieLastValidDurMs, dur)
+                if (pos > 1000L && dur > 0L && !hasMarkedMovieCompleted) {
+                    if (pos >= (dur * 0.90f)) {
+                        hasMarkedMovieCompleted = true
+                        CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+                            try {
+                                viewModel.playbackHistoryManager.markCompleted(
+                                    fileId = movie.id,
+                                    title = movieTitle,
+                                    durationMs = dur,
+                                    isSeries = false,
+                                    thumbnailUrl = movieThumb
+                                )
+                                com.clotube.app.data.DriveSyncWorker.enqueue(movieContext)
+                            } catch (_: Throwable) {}
+                        }
+                    } else {
+                        CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+                            try {
+                                viewModel.playbackHistoryManager.saveMoviePlaybackState(
+                                    fileId = movie.id,
+                                    title = movieTitle,
+                                    positionMs = pos,
+                                    durationMs = dur,
+                                    thumbnailUrl = movieThumb
+                                )
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
+            }
+        }
 
         fun commitMovieCompletion(finalDurMs: Long) {
             if (hasMarkedMovieCompleted) return
             hasMarkedMovieCompleted = true
             val safeDur = finalDurMs.coerceAtLeast(movie.durationMs).coerceAtLeast(1000L)
-            kotlinx.coroutines.CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+            CoroutineScope(Dispatchers.IO + NonCancellable).launch {
                 try {
                     viewModel.playbackHistoryManager.markCompleted(
                         fileId = movie.id,
@@ -212,7 +606,7 @@ fun ClotubeVideoPlayer(
             if (finalDur > 0L && finalPos >= (finalDur * 0.90f)) {
                 commitMovieCompletion(finalDur)
             } else if (finalPos > 1000L && finalDur > 0L && !hasMarkedMovieCompleted) {
-                kotlinx.coroutines.CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+                CoroutineScope(Dispatchers.IO + NonCancellable).launch {
                     try {
                         viewModel.playbackHistoryManager.saveMoviePlaybackState(
                             fileId = movie.id,
@@ -226,52 +620,77 @@ fun ClotubeVideoPlayer(
             }
         }
 
-        LaunchedEffect(activePlayer) {
-            viewModel.registerActivePlayer(activePlayer)
-            onPlayerCreated?.invoke(activePlayer)
-        }
-        ClotubeVideoPlayer(
-            mediaPlayer = activePlayer,
-            mediaId = movie.id,
-            startPositionMs = startPositionMs,
-            title = movieTitle,
-            thumbnailUrl = movie.thumbnailUrl,
-            fallbackDurationMs = movie.durationMs,
-            modifier = modifier,
-            isInitiallyFullscreen = true,
-            onPlaybackTimeUpdated = { posMs, durMs ->
-                if (posMs > 0L) movieLastValidPosMs = posMs
-                if (durMs > 0L) movieLastValidDurMs = maxOf(movieLastValidDurMs, durMs)
-            },
-            onPlaybackPauseOrStop = { curPos, curDur, lastPos, lastDur ->
-                persistMoviePauseOrStop(curPos, curDur, lastPos, lastDur)
-            },
-            onPlaybackEndedWithMetrics = { lastPos, lastDur ->
-                val resolvedDur = maxOf(lastDur, movieLastValidDurMs, movie.durationMs, lastPos, 1000L)
-                commitMovieCompletion(resolvedDur)
-            },
-            onReloadMedia = { startMs ->
-                if (startMs == 0L) {
-                    hasMarkedMovieCompleted = false
-                    movieLastValidPosMs = 0L
+        ClotubeMedia3Player(
+            engine = ClotubeMedia3Engine(
+                player = exoPlayer,
+                decoderManager = decoderManager,
+                dataSourceFactory = dataSourceFactory,
+                tokenRefreshProvider = viewModel.tokenRefreshProvider
+            ),
+            config = ClotubeMedia3ItemConfig(
+                mediaId = movie.id,
+                title = movieTitle,
+                thumbnailUrl = movie.thumbnailUrl,
+                fallbackDurationMs = movie.durationMs,
+                initialPositionMs = startPositionMs,
+                startPositionMs = startPositionMs,
+                externalSubtitles = movie.externalSubtitles,
+                isInitiallyFullscreen = true,
+                nextSequenceMatch = nextSequenceMatch
+            ),
+            callbacks = ClotubeMedia3Callbacks(
+                resolveMediaUriAndStartPos = {
+                    val localFile = downloadRepository.resolveVerifiedOfflineFile(movie.id)
+                    val uri = if (localFile != null) {
+                        Uri.fromFile(localFile)
+                    } else {
+                        if (ClotubeApp.cachedBearerToken.isNullOrBlank()) {
+                            viewModel.tokenRefreshProvider.getValidAccessToken(false)
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { ClotubeApp.cachedBearerToken = it }
+                        }
+                        DriveMediaSourceFactory.buildDriveStreamUri(movie.id)
+                    }
+                    val shouldResume = AppSettingsPreferences.getSnapshot(movieContext).resumePlayback
+                    val savedPos = when {
+                        startPositionMs > 0L -> startPositionMs
+                        shouldResume -> viewModel.playbackHistoryManager.getResumePosition(movie.id)
+                        else -> 0L
+                    }
+                    val safeResume = if (movie.durationMs > 0L && savedPos >= movie.durationMs - 5_000L) {
+                        0L
+                    } else {
+                        savedPos.coerceAtLeast(0L)
+                    }
+                    uri to safeResume
+                },
+                onPlaySequenceNext = onPlaySequenceNext,
+                onPlaybackTimeUpdated = { posMs, durMs ->
+                    if (posMs > 0L) movieLastValidPosMs = posMs
+                    if (durMs > 0L) movieLastValidDurMs = maxOf(movieLastValidDurMs, durMs)
+                },
+                onPlaybackPauseOrStop = { curPos, curDur, lastPos, lastDur ->
+                    persistMoviePauseOrStop(curPos, curDur, lastPos, lastDur)
+                },
+                onPlaybackEndedWithMetrics = { lastPos, lastDur ->
+                    val resolvedDur = maxOf(lastDur, movieLastValidDurMs, movie.durationMs, lastPos, 1000L)
+                    commitMovieCompletion(resolvedDur)
+                },
+                onToggleFullscreen = onToggleFullscreen,
+                onNavigateBack = {
+                    val curPos = exoPlayer.safePositionMs()
+                    val curDur = exoPlayer.safeDurationMs()
+                    persistMoviePauseOrStop(curPos, curDur, movieLastValidPosMs, movieLastValidDurMs)
+                    onClosePlayer()
                 }
-                viewModel.prepareAndPlayMovie(movie.id, startMs)
-            },
-            onPlayerCreated = onPlayerCreated,
-            onToggleFullscreen = onToggleFullscreen,
-            onNavigateBack = {
-                val curPos = activePlayer.safeCall(0L) { time }
-                val curDur = activePlayer.safeCall(0L) { length }
-                persistMoviePauseOrStop(curPos, curDur, movieLastValidPosMs, movieLastValidDurMs)
-                onClosePlayer()
-            }
+            ),
+            modifier = modifier
         )
     } else if (episode != null) {
         ClotubeVideoPlayer(
             episode = episode,
             viewModel = viewModel,
             startPositionMs = startPositionMs,
-            onPlayerCreated = onPlayerCreated,
             onClosePlayer = onClosePlayer,
             onToggleFullscreen = onToggleFullscreen,
             modifier = modifier
@@ -293,7 +712,6 @@ fun ClotubeVideoPlayer(
         initialPositionMs = 0L,
         startPositionMs = 0L,
         nextEpisode = null,
-        onPlayerCreated = null,
         onPreviousEpisode = null,
         onNextEpisode = null,
         onClosePlayer = onClosePlayer,
@@ -311,7 +729,6 @@ fun ClotubeVideoPlayer(
     initialPositionMs: Long = 0L,
     startPositionMs: Long = initialPositionMs,
     nextEpisode: Episode? = null,
-    onPlayerCreated: ((MediaPlayer) -> Unit)? = null,
     onPreviousEpisode: (() -> Unit)? = null,
     onNextEpisode: (() -> Unit)? = null,
     onToggleFullscreen: (() -> Unit)? = null,
@@ -324,7 +741,6 @@ fun ClotubeVideoPlayer(
         initialPositionMs = initialPositionMs,
         startPositionMs = startPositionMs,
         nextEpisode = nextEpisode,
-        onPlayerCreated = onPlayerCreated,
         onPreviousEpisode = onPreviousEpisode,
         onNextEpisode = onNextEpisode,
         onClosePlayer = onNavigateBack,
@@ -333,6 +749,7 @@ fun ClotubeVideoPlayer(
     )
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 fun ClotubeVideoPlayer(
     episode: Episode,
@@ -341,7 +758,6 @@ fun ClotubeVideoPlayer(
     initialPositionMs: Long = 0L,
     startPositionMs: Long = initialPositionMs,
     nextEpisode: Episode? = null,
-    onPlayerCreated: ((MediaPlayer) -> Unit)? = null,
     onPreviousEpisode: (() -> Unit)? = null,
     onNextEpisode: (() -> Unit)? = null,
     onClosePlayer: () -> Unit,
@@ -352,38 +768,28 @@ fun ClotubeVideoPlayer(
     forceExplicitStartPosition: Boolean = false
 ) {
     val context = LocalContext.current
-    val downloadRepository = remember { com.clotube.app.data.DownloadRepository(context) }
-    LaunchedEffect(episode.id) {
-        Log.i("ClotubePlayer", "--> ClotubeVideoPlayer COMPOSED for episode=${episode.id} (${episode.displayTitle})")
-    }
-    val coroutineScope = rememberCoroutineScope()
-    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val appContext = context.applicationContext
+    val appSettings by AppSettingsPreferences.settingsFlow(appContext).collectAsState(
+        initial = AppSettingsState()
+    )
+    val currentAppSettings by rememberUpdatedState(appSettings)
+    val downloadRepository = remember(appContext) { com.clotube.app.data.DownloadRepository(appContext) }
     val effectiveStartPositionMs = if (startPositionMs > 0L) startPositionMs else initialPositionMs
     val configIsLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val resolvedIsFullscreen = isFullscreen ?: configIsLandscape
 
-    fun isScreenVisible(): Boolean {
-        return lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-    }
-
-    var isLoading by remember { mutableStateOf(false) }
-    var isSurfaceReady by remember { mutableStateOf(false) }
-    var isPlayerDisposed by remember { mutableStateOf(false) }
-    var loadedEpisodeId by remember { mutableStateOf<String?>(null) }
+    var hasTriggeredNextForEpisode by remember(episode.id) { mutableStateOf(false) }
     var activeLoadedEpisodeId by remember { mutableStateOf("") }
     var triggeredEpisodeId by remember { mutableStateOf<String?>(null) }
     var savedOnExitEpisodeId by remember { mutableStateOf<String?>(null) }
-
-    var hasTriggeredNextForEpisode by remember(episode.id) { mutableStateOf(false) }
-    var showFloatingNext by remember(episode.id) { mutableStateOf(false) }
-    var isFloatingNextDismissed by remember(episode.id) { mutableStateOf(false) }
-    var countdownJob by remember(episode.id) { mutableStateOf<Job?>(null) }
-    var streamLoadJob by remember { mutableStateOf<Job?>(null) }
+    var isPlayerDisposed by remember { mutableStateOf(false) }
 
     val currentEpisodeState by rememberUpdatedState(episode)
     val currentNextEpisodeState by rememberUpdatedState(nextEpisode)
     val currentOnNextEpisodeState by rememberUpdatedState(onNextEpisode)
     val currentOnPreviousEpisodeState by rememberUpdatedState(onPreviousEpisode)
+    val currentEffectiveStartMs by rememberUpdatedState(effectiveStartPositionMs)
+    val currentForceExplicitStart by rememberUpdatedState(forceExplicitStartPosition)
 
     val resolvedSeriesId = remember(seriesId, episode.id) {
         seriesId?.trim()?.ifBlank { null }
@@ -393,141 +799,46 @@ fun ClotubeVideoPlayer(
     }
     val currentResolvedSeriesId by rememberUpdatedState(resolvedSeriesId)
 
-    // Reuse a single LibVLC and MediaPlayer across episode transitions so the landscape Surface
-    // is never torn down or raced with asynchronous native .release() calls.
-    val libVLCInstance = remember {
-        LibVLC(
-            context.applicationContext,
-            arrayListOf(
-                "--aout=audiotrack",
-                "--audio-time-stretch",
-                "--network-caching=1500",
-                "--file-caching=1500",
-                "--live-caching=1500",
-                "--no-sub-autodetect-file",
-                "--no-drop-late-frames",
-                "--no-skip-frames",
-                "--rtsp-tcp"
-            )
-        )
+    val fileSizeMap = remember { ConcurrentHashMap<String, Long>() }
+    SideEffect {
+        if (episode.sizeBytes >= 65_536L) {
+            fileSizeMap[episode.id] = episode.sizeBytes
+        }
     }
 
-    val mediaPlayer = remember(libVLCInstance) {
-        MediaPlayer(libVLCInstance)
-    }
-
-    LaunchedEffect(mediaPlayer) {
-        viewModel.registerActivePlayer(mediaPlayer)
-        onPlayerCreated?.invoke(mediaPlayer)
-    }
-
-    val player = mediaPlayer
-    val libVLC = libVLCInstance
-
-    val audioFocusManager = remember {
-        ClotubeAudioFocusManager(
-            context = context,
-            onPausePlayback = {
-                val isCurrentlyPlaying = player.safeCall(false) { isPlaying }
-                if (isCurrentlyPlaying) {
-                    player.safeCall(Unit) { pause() }
-                }
+    val okHttpClient = remember(viewModel) {
+        ClotubeMedia3Factory.buildStreamOkHttpClient(
+            tokenProvider = {
+                ClotubeApp.cachedBearerToken?.takeIf { it.isNotBlank() }
+                    ?: runBlocking(Dispatchers.IO) {
+                        viewModel.tokenRefreshProvider.getValidAccessToken(false)
+                    }?.also { if (it.isNotBlank()) ClotubeApp.cachedBearerToken = it }
             },
-            onResumePlayback = {
-                val isCurrentlyPlaying = player.safeCall(false) { isPlaying }
-                if (!isCurrentlyPlaying && !isLoading) {
-                    player.safeCall(Unit) { play() }
-                }
+            onTokenExpired = {
+                runBlocking(Dispatchers.IO) {
+                    viewModel.tokenRefreshProvider.refreshAccessToken()
+                }?.also { if (it.isNotBlank()) ClotubeApp.cachedBearerToken = it }
             }
         )
     }
-
-    var activeStreamUrl by remember(episode.id) { mutableStateOf("") }
-    var ensureListenerAttachedCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var resetUiForEpisodeCallback by remember { mutableStateOf<((Long, Long) -> Unit)?>(null) }
-
-    suspend fun loadAndPlayStream(
-        targetEpisode: Episode,
-        streamUrl: String,
-        startPositionMs: Long = 0L,
-        forceRefreshToken: Boolean = false
-    ) {
-        isLoading = true
-        try {
-            withContext(Dispatchers.IO) {
-                val isLocalFile = streamUrl.startsWith("file:", ignoreCase = true)
-                if (!isLocalFile) {
-                    if (forceRefreshToken) {
-                        viewModel.getFreshGoogleDriveAccessToken(forceRefresh = true)
-                    } else {
-                        val existingToken = viewModel.uiState.value.accessToken
-                        if (existingToken.isNullOrBlank()) {
-                            viewModel.getFreshGoogleDriveAccessToken(forceRefresh = false)
-                        }
-                    }
-                }
-
-                val totalDuration = targetEpisode.durationMs
-                val safeStartMs = if (totalDuration > 0L && startPositionMs >= totalDuration - 5_000L) {
-                    0L
-                } else {
-                    startPositionMs.coerceAtLeast(0L)
-                }
-                val startSec = (safeStartMs / 1000L).coerceAtLeast(0L)
-
-                Log.i("ClotubePlayer", "--> loadAndPlayStream creating LibVLC Media: ep=${targetEpisode.id}, streamUrl=$streamUrl, startPositionMs=$startPositionMs, startSec=$startSec")
-                val media = Media(libVLCInstance, Uri.parse(streamUrl)).apply {
-                    if (isLocalFile) {
-                        addOption(":file-caching=1500")
-                        addOption(":clock-jitter=0")
-                        addOption(":clock-synchro=0")
-                    } else {
-                        addOption(":network-caching=2000")
-                        addOption(":file-caching=2000")
-                        addOption(":http-reconnect")
-                        addOption(":clock-jitter=0")
-                        addOption(":clock-synchro=0")
-                    }
-                    applyClotubeMediaOptions(startSec)
-                    val subScale = PlaybackTrackPreferences.getTrackPreferences(context).subtitleScalePercent
-                    addOption(":sub-text-scale=$subScale")
-                    if (startSec > 0L) {
-                        addOption(":start-time=$startSec")
-                    }
-                    setHWDecoderEnabled(true, true)
-                }
-                try {
-                    withContext(Dispatchers.Main) {
-                        if (!isActive || isPlayerDisposed || currentEpisodeState.id != targetEpisode.id) {
-                            return@withContext
-                        }
-                        ensureListenerAttachedCallback?.invoke()
-                        mediaPlayer.safeCall(Unit) { stop() }
-                        mediaPlayer.safeCall(Unit) { this.media = media }
-                        activeLoadedEpisodeId = targetEpisode.id
-                        if (isScreenVisible()) {
-                            Log.i("ClotubePlayer", "--> Calling mediaPlayer.play() for ep=${targetEpisode.id}, startSec=$startSec, isLocal=$isLocalFile")
-                            audioFocusManager.requestAudioFocus()
-                            mediaPlayer.safeCall(Unit) { play() }
-                            Log.i("ClotubePlayer", "--> MediaPlayer.play() invoked (offline=$isLocalFile)")
-                        } else {
-                            mediaPlayer.safeCall(Unit) { pause() }
-                        }
-                    }
-                } finally {
-                    try {
-                        media.release()
-                    } catch (_: Throwable) {}
-                }
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e("ClotubePlayer", "Playback launch error: ${e.message}", e)
-        } finally {
-            if (currentEpisodeState.id == targetEpisode.id) {
-                isLoading = false
-            }
+    val dataSourceFactory = remember(appContext, okHttpClient) {
+        ClotubeMedia3Factory.buildDriveDataSourceFactory(
+            context = appContext,
+            okHttpClient = okHttpClient,
+            fileSizeLookup = { fileId -> fileSizeMap[fileId]?.takeIf { it > 0L } },
+            simpleCache = null
+        )
+    }
+    val decoderManager = remember { DecoderManager() }
+    val exoPlayer = remember(appContext) {
+        val renderersFactory = NextRenderersFactory(appContext)
+            .apply { setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON) }
+            .setDecoderManager(decoderManager)
+        buildConfiguredExoPlayer(
+            context = appContext,
+            renderersFactory = renderersFactory
+        ).also { player ->
+            decoderManager.attach(player)
         }
     }
 
@@ -541,8 +852,8 @@ fun ClotubeVideoPlayer(
         }
         savedOnExitEpisodeId = targetEpisode.id
         try {
-            val current = mediaPlayer.safeCall(0L) { time }
-            val total = mediaPlayer.safeCall(0L) { length }
+            val current = exoPlayer.safePositionMs()
+            val total = exoPlayer.safeDurationMs().takeIf { it > 0L } ?: targetEpisode.durationMs
             if (total > 0L && current >= 3000L) {
                 val isNearEnd = current >= (total * 0.95f) || (total - current <= 15_000L)
                 if (isNearEnd) {
@@ -571,33 +882,25 @@ fun ClotubeVideoPlayer(
         } catch (_: Throwable) {}
     }
 
+    var resetUiForEpisodeCallback by remember { mutableStateOf<((Long, Long) -> Unit)?>(null) }
+
     fun triggerNextEpisodeSafely() {
         val finishedEpisode = currentEpisodeState
         if (hasTriggeredNextForEpisode || triggeredEpisodeId == finishedEpisode.id) return
         hasTriggeredNextForEpisode = true
         triggeredEpisodeId = finishedEpisode.id
         activeLoadedEpisodeId = ""
-        countdownJob?.cancel()
-        countdownJob = null
-        showFloatingNext = false
-        isFloatingNextDismissed = true
-        streamLoadJob?.cancel()
-        streamLoadJob = null
 
-        // 1. Immediately detach listener and stop current player so EndReached or TimeChanged
-        // cannot fire a second time or bleed old timestamps into the next episode!
-        val finalDuration = mediaPlayer.safeCall(0L) { length }
+        val finalDuration = exoPlayer.safeDurationMs()
             .coerceAtLeast(finishedEpisode.durationMs)
             .coerceAtLeast(1000L)
-        mediaPlayer.safeCall(Unit) { setEventListener(null) }
-        mediaPlayer.safeCall(Unit) { stop() }
+        exoPlayer.stop()
 
         val upcomingEpisode = currentNextEpisodeState
             ?: viewModel.getNextEpisode(currentResolvedSeriesId, finishedEpisode.id)
 
         resetUiForEpisodeCallback?.invoke(0L, upcomingEpisode?.durationMs ?: 0L)
 
-        // 2. Explicitly mark ONLY the finishedEpisode as completed, and set the nextEpisode resume pointer to 0L
         viewModel.viewModelScope.launch(Dispatchers.IO + NonCancellable) {
             viewModel.playbackHistoryManager.completeEpisodeAndAdvance(
                 seriesId = currentResolvedSeriesId,
@@ -612,10 +915,9 @@ fun ClotubeVideoPlayer(
                 nextEpisodeNumber = upcomingEpisode?.episodeNumber,
                 nextThumbnailUrl = upcomingEpisode?.thumbnailUrl
             )
-            com.clotube.app.data.DriveSyncWorker.enqueue(context.applicationContext)
+            com.clotube.app.data.DriveSyncWorker.enqueue(appContext)
         }
 
-        // 3. Advance UI to nextEpisode with explicit startPositionMs = 0L
         if (upcomingEpisode != null) {
             currentOnNextEpisodeState?.invoke()
         }
@@ -623,24 +925,17 @@ fun ClotubeVideoPlayer(
 
     fun switchEpisodeFromControls(isNext: Boolean) {
         val outgoingEpisode = currentEpisodeState
-        val current = mediaPlayer.safeCall(0L) { time }
-        val total = mediaPlayer.safeCall(0L) { length }
+        val current = exoPlayer.safePositionMs()
+        val total = exoPlayer.safeDurationMs()
         val isNearEnd = isNext && total > 0L && (current >= (total * 0.95f) || (total - current <= 15_000L))
         if (isNearEnd) {
             triggerNextEpisodeSafely()
             return
         }
 
-        countdownJob?.cancel()
-        countdownJob = null
-        showFloatingNext = false
-        streamLoadJob?.cancel()
-        streamLoadJob = null
-
         saveEpisodeProgressIfNeeded(outgoingEpisode, currentResolvedSeriesId)
         activeLoadedEpisodeId = ""
-        mediaPlayer.safeCall(Unit) { setEventListener(null) }
-        mediaPlayer.safeCall(Unit) { stop() }
+        exoPlayer.stop()
 
         val targetDuration = if (isNext) currentNextEpisodeState?.durationMs ?: 0L else 0L
         resetUiForEpisodeCallback?.invoke(0L, targetDuration)
@@ -652,153 +947,26 @@ fun ClotubeVideoPlayer(
         }
     }
 
-    // Session-level LibVLC & MediaPlayer release ONLY when leaving ClotubeVideoPlayer entirely
-    DisposableEffect(mediaPlayer) {
-        audioFocusManager.requestAudioFocus()
-        isPlayerDisposed = false
-        onDispose {
-            isPlayerDisposed = true
-            streamLoadJob?.cancel()
-            streamLoadJob = null
-            countdownJob?.cancel()
-            countdownJob = null
-
-            // Abandon audio focus and silence callbacks FIRST
-            try {
-                audioFocusManager.abandonFocus()
-            } catch (_: Throwable) {}
-
-            viewModel.unregisterActivePlayer(mediaPlayer)
-            saveEpisodeProgressIfNeeded(currentEpisodeState, currentResolvedSeriesId)
-            loadedEpisodeId = null
-            activeLoadedEpisodeId = ""
-
-            val playerToRelease = player
-            val vlcToRelease = libVLC
-
-            // Synchronous Main-thread teardown before background native release
-            playerToRelease.safeCall(Unit) { setEventListener(null) }
-            playerToRelease.safeCall(Unit) { stop() }
-            playerToRelease.safeCall(Unit) { detachViews() }
-
-            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    if (!playerToRelease.isReleased) {
-                        playerToRelease.release()
-                    }
-                } catch (_: Throwable) {}
-                try {
-                    if (!vlcToRelease.isReleased) {
-                        vlcToRelease.release()
-                    }
-                } catch (_: Throwable) {}
-            }
-        }
-    }
-
-    // Per-episode disposal ONLY handles progress saving (never tears down LibVLC or orientation)
+    // Per-episode disposal ONLY handles progress saving (never tears down ExoPlayer or orientation)
     DisposableEffect(episode.id) {
+        if (triggeredEpisodeId == episode.id) triggeredEpisodeId = null
+        if (savedOnExitEpisodeId == episode.id) savedOnExitEpisodeId = null
         onDispose {
             saveEpisodeProgressIfNeeded(episode, resolvedSeriesId)
             if (!isPlayerDisposed) {
                 activeLoadedEpisodeId = ""
-                mediaPlayer.safeCall(Unit) { setEventListener(null) }
-                mediaPlayer.safeCall(Unit) { stop() }
             }
-        }
-    }
-
-    var computedInitialPositionMs by remember(episode.id) { mutableLongStateOf(effectiveStartPositionMs) }
-
-    // Initial launch & episode switch with progress recovery (do not deadlock indefinitely on isSurfaceReady)
-    LaunchedEffect(episode.id) {
-        Log.i("ClotubePlayer", "--> LaunchedEffect triggered: ep=${episode.id}, isSurfaceReady=$isSurfaceReady, loadedId=$loadedEpisodeId")
-        if (!isSurfaceReady) {
-            withTimeoutOrNull(400L) {
-                snapshotFlow { isSurfaceReady }.first { it }
-            }
-            Log.i("ClotubePlayer", "--> LaunchedEffect surface wait completed: ep=${episode.id}, isSurfaceReady=$isSurfaceReady")
-        }
-        if (loadedEpisodeId == episode.id && (isLoading || mediaPlayer.safeCall(false) { isPlaying })) return@LaunchedEffect
-        loadedEpisodeId = episode.id
-
-        // 1. Reset per-episode playback states
-        hasTriggeredNextForEpisode = false
-        if (triggeredEpisodeId == episode.id) {
-            triggeredEpisodeId = null
-        }
-        if (savedOnExitEpisodeId == episode.id) {
-            savedOnExitEpisodeId = null
-        }
-        showFloatingNext = false
-        isFloatingNextDismissed = false
-        isLoading = true
-        activeLoadedEpisodeId = ""
-        resetUiForEpisodeCallback?.invoke(effectiveStartPositionMs, episode.durationMs)
-
-        // 2. Stop previous media cleanly on the existing MediaPlayer without detaching the landscape Surface!
-        mediaPlayer.safeCall(Unit) { setEventListener(null) }
-        mediaPlayer.safeCall(Unit) { stop() }
-
-        // 3. Resolve playback source (offline-first check) and start position
-        Log.i("ClotubePlayer", "--> Resolving playback source for ${episode.id} (${episode.displayTitle})")
-        val (localFile, resumePos) = withContext(Dispatchers.IO) {
-            val offlineFile = downloadRepository.resolveVerifiedOfflineFile(episode.id)
-            val savedPos = if (forceExplicitStartPosition) {
-                effectiveStartPositionMs
-            } else if (effectiveStartPositionMs > 0L) {
-                effectiveStartPositionMs
-            } else {
-                viewModel.playbackHistoryManager.getResumePosition(episode.id)
-            }
-            Pair(offlineFile, savedPos)
-        }
-
-        val streamUrl = if (localFile != null) {
-            Log.i("ClotubePlayer", "--> Playing OFFLINE file: ${localFile.absolutePath} (${localFile.length()} bytes)")
-            Uri.fromFile(localFile).toString()
-        } else {
-            val onlineUrl = com.clotube.app.media.DriveStreamEngine.getStreamUrl(episode.id)
-            Log.i("ClotubePlayer", "--> Playing ONLINE proxy stream: $onlineUrl | Resume:${resumePos}ms")
-            onlineUrl
-        }
-        if (streamUrl.isBlank()) {
-            loadedEpisodeId = null
-            isLoading = false
-            Toast.makeText(context, "Stream link resolution failed", Toast.LENGTH_SHORT).show()
-            return@LaunchedEffect
-        }
-        activeStreamUrl = streamUrl
-
-        computedInitialPositionMs = resumePos
-        resetUiForEpisodeCallback?.invoke(resumePos, episode.durationMs)
-        try {
-            loadAndPlayStream(
-                targetEpisode = episode,
-                streamUrl = streamUrl,
-                startPositionMs = resumePos
-            )
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            if (activeLoadedEpisodeId != episode.id) {
-                loadedEpisodeId = null
-            }
-            throw ce
-        } catch (e: Exception) {
-            Log.e("ClotubePlayer", "Failed to load media: ${e.message}", e)
-            isLoading = false
         }
     }
 
     // Periodic progress saving loop (guarded against episode transitions)
-    LaunchedEffect(episode.id, mediaPlayer) {
+    LaunchedEffect(episode.id, exoPlayer) {
         while (isActive) {
             delay(4000L)
             if (hasTriggeredNextForEpisode || activeLoadedEpisodeId != episode.id) continue
-            val isPlaying = mediaPlayer.safeCall(false) { isPlaying }
-            if (!isPlaying) continue
-            val current = mediaPlayer.safeCall(0L) { time }
-            val total = mediaPlayer.safeCall(0L) { length }
-            if (hasTriggeredNextForEpisode || activeLoadedEpisodeId != episode.id) continue
+            if (!exoPlayer.isPlaying) continue
+            val current = exoPlayer.safePositionMs()
+            val total = exoPlayer.safeDurationMs().takeIf { it > 0L } ?: episode.durationMs
             if (total > 0L && current >= 3000L) {
                 viewModel.playbackHistoryManager.saveProgress(
                     fileId = episode.id,
@@ -820,114 +988,174 @@ fun ClotubeVideoPlayer(
     val eNum = episode.episodeNumber.toString().padStart(2, '0')
     val formattedEpisodeTitle = "S${sNum}:E${eNum} • ${episode.displayTitle}"
 
-    ClotubeVideoPlayer(
-        mediaPlayer = mediaPlayer,
-        mediaId = episode.id,
-        title = formattedEpisodeTitle,
-        thumbnailUrl = episode.thumbnailUrl,
-        fallbackDurationMs = episode.durationMs,
-        initialPositionMs = computedInitialPositionMs,
-        startPositionMs = computedInitialPositionMs,
-        activeStreamUrl = activeStreamUrl,
-        tokenRefreshProvider = viewModel.tokenRefreshProvider,
-        modifier = modifier,
-        isInitiallyFullscreen = resolvedIsFullscreen,
-        isFullscreen = resolvedIsFullscreen,
-        audioFocusManager = audioFocusManager,
-        onPreviousEpisode = currentOnPreviousEpisodeState?.let {
-            { switchEpisodeFromControls(isNext = false) }
-        },
-        onNextEpisode = currentOnNextEpisodeState?.let {
-            { switchEpisodeFromControls(isNext = true) }
-        },
-        nextEpisode = nextEpisode,
-        onPlayNextEpisode = { _ ->
-            triggerNextEpisodeSafely()
-        },
-        onFullscreenChanged = onFullscreenChanged,
-        onReloadMedia = { reloadStartMs ->
-            val targetEp = currentEpisodeState
-            streamLoadJob?.cancel()
-            streamLoadJob = coroutineScope.launch {
-                val url = withContext(Dispatchers.IO) {
-                    val offline = downloadRepository.resolveVerifiedOfflineFile(targetEp.id)
-                    if (offline != null) {
-                        Log.i("ClotubePlayer", "--> Reloading OFFLINE file: ${offline.absolutePath}")
-                        Uri.fromFile(offline).toString()
-                    } else {
-                        val onlineUrl = activeStreamUrl.ifBlank { viewModel.getStreamUrlForEpisode(targetEp.id) }
-                        Log.i("ClotubePlayer", "--> Reloading ONLINE stream: $onlineUrl")
-                        onlineUrl
+    ClotubeMedia3Player(
+        engine = ClotubeMedia3Engine(
+            player = exoPlayer,
+            decoderManager = decoderManager,
+            dataSourceFactory = dataSourceFactory,
+            tokenRefreshProvider = viewModel.tokenRefreshProvider
+        ),
+        config = ClotubeMedia3ItemConfig(
+            mediaId = episode.id,
+            title = formattedEpisodeTitle,
+            thumbnailUrl = episode.thumbnailUrl,
+            fallbackDurationMs = episode.durationMs,
+            initialPositionMs = effectiveStartPositionMs,
+            startPositionMs = effectiveStartPositionMs,
+            externalSubtitles = episode.externalSubtitles,
+            isInitiallyFullscreen = resolvedIsFullscreen,
+            isFullscreen = resolvedIsFullscreen,
+            nextEpisode = nextEpisode
+        ),
+        callbacks = ClotubeMedia3Callbacks(
+            resolveMediaUriAndStartPos = {
+                val targetEp = currentEpisodeState
+                val offlineFile = downloadRepository.resolveVerifiedOfflineFile(targetEp.id)
+                val uri = if (offlineFile != null) {
+                    Log.i(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "Playing OFFLINE file: ${offlineFile.absolutePath} (${offlineFile.length()} bytes)")
+                    Uri.fromFile(offlineFile)
+                } else {
+                    if (ClotubeApp.cachedBearerToken.isNullOrBlank()) {
+                        viewModel.tokenRefreshProvider.getValidAccessToken(false)
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { ClotubeApp.cachedBearerToken = it }
                     }
+                    val driveUri = DriveMediaSourceFactory.buildDriveStreamUri(targetEp.id)
+                    Log.i(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "Playing Drive stream: $driveUri")
+                    driveUri
                 }
-                if (url.isNotBlank()) {
-                    loadAndPlayStream(
-                        targetEpisode = targetEp,
-                        streamUrl = url,
-                        startPositionMs = reloadStartMs,
-                        forceRefreshToken = false
-                    )
+                val shouldResume = AppSettingsPreferences.getSnapshot(appContext).resumePlayback
+                val savedPos = when {
+                    currentForceExplicitStart -> currentEffectiveStartMs
+                    currentEffectiveStartMs > 0L -> currentEffectiveStartMs
+                    shouldResume -> viewModel.playbackHistoryManager.getResumePosition(targetEp.id)
+                    else -> 0L
                 }
+                val totalDuration = targetEp.durationMs
+                val safeResume = if (totalDuration > 0L && savedPos >= totalDuration - 5_000L) {
+                    0L
+                } else {
+                    savedPos.coerceAtLeast(0L)
+                }
+                uri to safeResume
+            },
+            onPreviousEpisode = currentOnPreviousEpisodeState?.let {
+                { switchEpisodeFromControls(isNext = false) }
+            },
+            onNextEpisode = currentOnNextEpisodeState?.let {
+                { switchEpisodeFromControls(isNext = true) }
+            },
+            onPlayNextEpisode = { _ ->
+                triggerNextEpisodeSafely()
+            },
+            onFullscreenChanged = onFullscreenChanged,
+            onPlaybackEnded = {
+                if (currentAppSettings.autoPlayNextEpisode) {
+                    triggerNextEpisodeSafely()
+                }
+            },
+            onMediaPreparedForId = { preparedId ->
+                activeLoadedEpisodeId = preparedId
+            },
+            onSessionDisposing = {
+                isPlayerDisposed = true
+                saveEpisodeProgressIfNeeded(currentEpisodeState, currentResolvedSeriesId)
+                activeLoadedEpisodeId = ""
+            },
+            onBindResetUi = { resetUi ->
+                resetUiForEpisodeCallback = resetUi
+            },
+            onToggleFullscreen = onToggleFullscreen,
+            onNavigateBack = {
+                saveEpisodeProgressIfNeeded(currentEpisodeState, currentResolvedSeriesId)
+                onClosePlayer()
             }
-        },
-        onPlaybackEnded = {
-            triggerNextEpisodeSafely()
-        },
-        onSurfaceReady = {
-            if (!isSurfaceReady) {
-                isSurfaceReady = true
-            }
-        },
-        onBindListenerAndReset = { ensureAttached, resetUi ->
-            ensureListenerAttachedCallback = ensureAttached
-            resetUiForEpisodeCallback = resetUi
-        },
-        onToggleFullscreen = onToggleFullscreen,
-        onNavigateBack = {
-            saveEpisodeProgressIfNeeded(currentEpisodeState, currentResolvedSeriesId)
-            onClosePlayer()
-        }
+        ),
+        modifier = modifier
     )
 }
 
+private data class ClotubeMedia3Engine(
+    val player: ExoPlayer,
+    val decoderManager: DecoderManager,
+    val dataSourceFactory: DataSource.Factory,
+    val tokenRefreshProvider: TokenRefreshProvider? = null
+)
+
+private data class ClotubeMedia3ItemConfig(
+    val mediaId: String,
+    val title: String,
+    val thumbnailUrl: String? = null,
+    val fallbackDurationMs: Long = 0L,
+    val initialPositionMs: Long = 0L,
+    val startPositionMs: Long = initialPositionMs,
+    val externalSubtitles: List<ExternalSubtitleTrack> = emptyList(),
+    val isInitiallyFullscreen: Boolean = false,
+    val isFullscreen: Boolean = isInitiallyFullscreen,
+    val nextEpisode: Episode? = null,
+    val nextSequenceMatch: NextSequenceStepMatch? = null
+)
+
+private class ClotubeMedia3Callbacks(
+    val resolveMediaUriAndStartPos: suspend () -> Pair<Uri, Long>,
+    val onPreviousEpisode: (() -> Unit)? = null,
+    val onNextEpisode: (() -> Unit)? = null,
+    val onPlayNextEpisode: ((Episode) -> Unit)? = null,
+    val onPlaySequenceNext: ((SequenceStep) -> Unit)? = null,
+    val onFullscreenChanged: ((Boolean) -> Unit)? = null,
+    val onIsPlayingChanged: ((Boolean) -> Unit)? = null,
+    val onPlaybackEnded: (() -> Unit)? = null,
+    val onPlaybackTimeUpdated: ((posMs: Long, durMs: Long) -> Unit)? = null,
+    val onPlaybackPauseOrStop: ((currentPosMs: Long, currentDurMs: Long, lastPosMs: Long, lastDurMs: Long) -> Unit)? = null,
+    val onPlaybackEndedWithMetrics: ((lastPosMs: Long, lastDurMs: Long) -> Unit)? = null,
+    val onMediaPreparedForId: ((String) -> Unit)? = null,
+    val onSessionDisposing: (() -> Unit)? = null,
+    val onBindResetUi: (((Long, Long) -> Unit) -> Unit)? = null,
+    val onToggleFullscreen: (() -> Unit)? = null,
+    val onNavigateBack: () -> Unit
+)
+
+@OptIn(UnstableApi::class)
 @Composable
-fun ClotubeVideoPlayer(
-    mediaPlayer: MediaPlayer,
-    mediaId: String = "",
-    title: String,
-    thumbnailUrl: String? = null,
-    fallbackDurationMs: Long = 0L,
-    initialPositionMs: Long = 0L,
-    startPositionMs: Long = initialPositionMs,
-    activeStreamUrl: String = "",
-    tokenRefreshProvider: TokenRefreshProvider? = null,
-    modifier: Modifier = Modifier,
-    isInitiallyFullscreen: Boolean = false,
-    isFullscreen: Boolean = isInitiallyFullscreen,
-    audioFocusManager: ClotubeAudioFocusManager? = null,
-    onPreviousEpisode: (() -> Unit)? = null,
-    onNextEpisode: (() -> Unit)? = null,
-    nextEpisode: Episode? = null,
-    onPlayNextEpisode: ((Episode) -> Unit)? = null,
-    nextEpisodeTitle: String? = null,
-    onFullscreenChanged: ((Boolean) -> Unit)? = null,
-    onIsPlayingChanged: ((Boolean) -> Unit)? = null,
-    onPlaybackEnded: (() -> Unit)? = null,
-    onPlaybackTimeUpdated: ((posMs: Long, durMs: Long) -> Unit)? = null,
-    onPlaybackPauseOrStop: ((currentPosMs: Long, currentDurMs: Long, lastPosMs: Long, lastDurMs: Long) -> Unit)? = null,
-    onPlaybackEndedWithMetrics: ((lastPosMs: Long, lastDurMs: Long) -> Unit)? = null,
-    onReloadMedia: ((startPositionMs: Long) -> Unit)? = null,
-    onPlayerCreated: ((MediaPlayer) -> Unit)? = null,
-    onSurfaceReady: (() -> Unit)? = null,
-    onToggleFullscreen: (() -> Unit)? = null,
-    onNavigateBack: () -> Unit,
-    onBindListenerAndReset: ((ensureAttached: () -> Unit, resetUi: (Long, Long) -> Unit) -> Unit)? = null
+private fun ClotubeMedia3Player(
+    engine: ClotubeMedia3Engine,
+    config: ClotubeMedia3ItemConfig,
+    callbacks: ClotubeMedia3Callbacks,
+    modifier: Modifier = Modifier
 ) {
+    val exoPlayer = engine.player
+    val decoderManager = engine.decoderManager
+    val dataSourceFactory = engine.dataSourceFactory
+    val tokenRefreshProvider = engine.tokenRefreshProvider
+    val mediaId = config.mediaId
+    val title = config.title
+    val thumbnailUrl = config.thumbnailUrl
+    val fallbackDurationMs = config.fallbackDurationMs
+    val initialPositionMs = config.initialPositionMs
+    val startPositionMs = config.startPositionMs
+    val externalSubtitles = config.externalSubtitles
+    val isInitiallyFullscreen = config.isInitiallyFullscreen
+    val isFullscreen = config.isFullscreen
+    val nextEpisode = config.nextEpisode
+    val nextSequenceMatch = config.nextSequenceMatch
+    val currentCallbacks by rememberUpdatedState(callbacks)
+    val resolveMediaUriAndStartPos: suspend () -> Pair<Uri, Long> = { currentCallbacks.resolveMediaUriAndStartPos() }
+    val onPreviousEpisode = callbacks.onPreviousEpisode
+    val onNextEpisode = callbacks.onNextEpisode
+    val onPlayNextEpisode = callbacks.onPlayNextEpisode
+    val onPlaySequenceNext = callbacks.onPlaySequenceNext
+    val onFullscreenChanged = callbacks.onFullscreenChanged
+    val onIsPlayingChanged = callbacks.onIsPlayingChanged
+    val onPlaybackEnded = callbacks.onPlaybackEnded
+    val onPlaybackTimeUpdated = callbacks.onPlaybackTimeUpdated
+    val onPlaybackPauseOrStop = callbacks.onPlaybackPauseOrStop
+    val onPlaybackEndedWithMetrics = callbacks.onPlaybackEndedWithMetrics
+    val onMediaPreparedForId = callbacks.onMediaPreparedForId
+    val onSessionDisposing = callbacks.onSessionDisposing
+    val onBindResetUi = callbacks.onBindResetUi
+    val onToggleFullscreen = callbacks.onToggleFullscreen
+    val onNavigateBack = callbacks.onNavigateBack
     val context = LocalContext.current
-    val downloadRepository = remember { com.clotube.app.data.DownloadRepository(context) }
-    LaunchedEffect(mediaPlayer) {
-        onPlayerCreated?.invoke(mediaPlayer)
-    }
     val effectiveTokenRefreshProvider = remember(tokenRefreshProvider, context) {
         tokenRefreshProvider ?: TokenRefreshProvider(context.applicationContext)
     }
@@ -937,82 +1165,67 @@ fun ClotubeVideoPlayer(
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
-    var isPlayerDisposed by remember(mediaPlayer) { mutableStateOf(false) }
+    val appSettings by AppSettingsPreferences.settingsFlow(context).collectAsState(
+        initial = AppSettingsState()
+    )
+    val seekStepMs = appSettings.seekStepSeconds.coerceIn(5, 60) * 1000L
+    val currentSeekStepMs by rememberUpdatedState(seekStepMs)
+
+    var isPlayerDisposed by remember(exoPlayer) { mutableStateOf(false) }
 
     val bluetoothAudioKeepAlive = remember {
         BluetoothAudioKeepAlive(coroutineScope)
     }
-
     DisposableEffect(bluetoothAudioKeepAlive) {
         bluetoothAudioKeepAlive.start()
-        onDispose {
-            bluetoothAudioKeepAlive.release()
-        }
+        onDispose { bluetoothAudioKeepAlive.release() }
     }
 
     var sessionManagerRef by remember { mutableStateOf<ClotubeMediaSessionManager?>(null) }
 
-    val effectiveAudioFocusManager = audioFocusManager ?: remember(context) {
+    fun isInPipNow(): Boolean {
+        return PipPlaybackController.isInPipMode.value || (activity?.isInPictureInPictureMode == true)
+    }
+
+    fun isScreenVisible(): Boolean {
+        return lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || isInPipNow()
+    }
+
+    var isPlaying by remember(exoPlayer) { mutableStateOf(exoPlayer.isPlaying) }
+    var isBuffering by remember(exoPlayer) { mutableStateOf(true) }
+    var isSeeking by remember(exoPlayer) { mutableStateOf(false) }
+    var accumulatedSeekTargetMs by remember(exoPlayer) { mutableLongStateOf(-1L) }
+    var seekDebounceJob by remember { mutableStateOf<Job?>(null) }
+    var seekWatchdogJob by remember { mutableStateOf<Job?>(null) }
+    var seekSafetyUnlockJob by remember { mutableStateOf<Job?>(null) }
+    var hasEnded by remember(exoPlayer) { mutableStateOf(false) }
+    var isFirstFrameRendered by remember(exoPlayer) { mutableStateOf(false) }
+    var hasRenderedFirstFrame by remember(exoPlayer) { mutableStateOf(false) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    var autoHideJob by remember { mutableStateOf<Job?>(null) }
+
+    val effectiveAudioFocusManager = remember(context, exoPlayer) {
         ClotubeAudioFocusManager(
             context = context,
             onPausePlayback = {
                 bluetoothAudioKeepAlive.stop()
-                val isCurrentlyPlaying = mediaPlayer.safeCall(false) { isPlaying }
-                if (isCurrentlyPlaying) {
-                    mediaPlayer.safeCall(Unit) { pause() }
-                    val currentTime = mediaPlayer.safeCall(0L) { time }
-                    sessionManagerRef?.updatePlaybackState(isPlaying = false, currentPositionMs = currentTime)
+                if (exoPlayer.isPlaying) {
+                    exoPlayer.pause()
+                    sessionManagerRef?.updatePlaybackState(isPlaying = false, currentPositionMs = exoPlayer.safePositionMs())
                 }
             },
             onResumePlayback = {
-                // Only resume if app is still foregrounded and visible on screen
-                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                    val isCurrentlyPlaying = mediaPlayer.safeCall(false) { isPlaying }
-                    if (!isCurrentlyPlaying) {
-                        bluetoothAudioKeepAlive.start()
-                        mediaPlayer.safeCall(Unit) { play() }
-                        val currentTime = mediaPlayer.safeCall(0L) { time }
-                        sessionManagerRef?.updatePlaybackState(isPlaying = true, currentPositionMs = currentTime)
-                    }
+                if (isScreenVisible() && !exoPlayer.isPlaying) {
+                    bluetoothAudioKeepAlive.start()
+                    exoPlayer.play()
+                    sessionManagerRef?.updatePlaybackState(isPlaying = true, currentPositionMs = exoPlayer.safePositionMs())
                 }
             }
         )
     }
 
-    DisposableEffect(effectiveAudioFocusManager, mediaPlayer, bluetoothAudioKeepAlive, lifecycleOwner) {
-        effectiveAudioFocusManager.setPlaybackCallbacks(
-            onPause = {
-                bluetoothAudioKeepAlive.stop()
-                val isCurrentlyPlaying = mediaPlayer.safeCall(false) { isPlaying }
-                if (isCurrentlyPlaying) {
-                    mediaPlayer.safeCall(Unit) { pause() }
-                    val currentTime = mediaPlayer.safeCall(0L) { time }
-                    sessionManagerRef?.updatePlaybackState(isPlaying = false, currentPositionMs = currentTime)
-                }
-            },
-            onResume = {
-                // Only resume if app is still foregrounded and visible on screen
-                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                    val isCurrentlyPlaying = mediaPlayer.safeCall(false) { isPlaying }
-                    if (!isCurrentlyPlaying) {
-                        bluetoothAudioKeepAlive.start()
-                        mediaPlayer.safeCall(Unit) { play() }
-                        val currentTime = mediaPlayer.safeCall(0L) { time }
-                        sessionManagerRef?.updatePlaybackState(isPlaying = true, currentPositionMs = currentTime)
-                    }
-                }
-            }
-        )
-        onDispose {}
-    }
-
-    fun requestPlaybackAudioFocus(): Boolean {
-        return effectiveAudioFocusManager.requestAudioFocus()
-    }
-
-    fun abandonPlaybackAudioFocus() {
-        effectiveAudioFocusManager.abandonAudioFocus()
-    }
+    fun requestPlaybackAudioFocus(): Boolean = effectiveAudioFocusManager.requestAudioFocus()
+    fun abandonPlaybackAudioFocus() = effectiveAudioFocusManager.abandonAudioFocus()
 
     DisposableEffect(effectiveAudioFocusManager) {
         onDispose {
@@ -1023,71 +1236,63 @@ fun ClotubeVideoPlayer(
 
     val currentMediaId by rememberUpdatedState(mediaId)
     val currentFallbackDurationMs by rememberUpdatedState(fallbackDurationMs)
+    val currentExternalSubtitles by rememberUpdatedState(externalSubtitles)
+    val currentResolveUriAndStartPos by rememberUpdatedState(resolveMediaUriAndStartPos)
     val currentOnNextEpisode by rememberUpdatedState(onNextEpisode)
     val currentOnPreviousEpisode by rememberUpdatedState(onPreviousEpisode)
     val currentOnPlaybackEnded by rememberUpdatedState(onPlaybackEnded)
     val currentOnPlaybackTimeUpdated by rememberUpdatedState(onPlaybackTimeUpdated)
     val currentOnPlaybackPauseOrStop by rememberUpdatedState(onPlaybackPauseOrStop)
     val currentOnPlaybackEndedWithMetrics by rememberUpdatedState(onPlaybackEndedWithMetrics)
-    val currentOnReloadMedia by rememberUpdatedState(onReloadMedia)
-    val currentOnSurfaceReady by rememberUpdatedState(onSurfaceReady)
+    val currentOnMediaPreparedForId by rememberUpdatedState(onMediaPreparedForId)
+    val currentOnSessionDisposing by rememberUpdatedState(onSessionDisposing)
     val currentOnIsPlayingChanged by rememberUpdatedState(onIsPlayingChanged)
 
-    var userIntendedToPlay by remember(mediaPlayer) { mutableStateOf(true) }
+    var userIntendedToPlay by remember(exoPlayer) { mutableStateOf(true) }
     var queueDebouncedSeekRef by remember { mutableStateOf<((Long) -> Unit)?>(null) }
     var handlePlayPauseToggleRef by remember { mutableStateOf<(() -> Unit)?>(null) }
 
-    val sessionManager = remember(mediaPlayer) {
+    val sessionManager = remember(exoPlayer) {
         ClotubeMediaSessionManager(
             context = context,
             actionPlayPauseToggle = {
                 handlePlayPauseToggleRef?.invoke() ?: run {
-                    mediaPlayer.let { player ->
-                        if (player.safeCall(false) { isPlaying }) {
-                            userIntendedToPlay = false
-                            player.safeCall(Unit) { pause() }
-                        } else {
-                            userIntendedToPlay = true
-                            requestPlaybackAudioFocus()
-                            player.safeCall(Unit) { play() }
-                        }
+                    if (exoPlayer.isPlaying) {
+                        userIntendedToPlay = false
+                        exoPlayer.pause()
+                    } else {
+                        userIntendedToPlay = true
+                        requestPlaybackAudioFocus()
+                        exoPlayer.play()
                     }
                 }
             },
             actionPlay = {
-                mediaPlayer.let { player ->
-                    userIntendedToPlay = true
-                    if (!player.safeCall(false) { isPlaying }) {
-                        requestPlaybackAudioFocus()
-                        player.safeCall(Unit) { play() }
-                    }
+                userIntendedToPlay = true
+                if (!exoPlayer.isPlaying) {
+                    requestPlaybackAudioFocus()
+                    exoPlayer.play()
                 }
             },
             actionPause = {
-                mediaPlayer.let { player ->
-                    userIntendedToPlay = false
-                    if (player.safeCall(false) { isPlaying }) {
-                        player.safeCall(Unit) { pause() }
-                    }
+                userIntendedToPlay = false
+                if (exoPlayer.isPlaying) {
+                    exoPlayer.pause()
                 }
             },
             actionNext = { currentOnNextEpisode?.invoke() },
             actionPrevious = { currentOnPreviousEpisode?.invoke() },
             actionFastForward = {
-                queueDebouncedSeekRef?.invoke(10_000L) ?: run {
-                    mediaPlayer.let { player ->
-                        val maxLen = player.safeCall(0L) { length }.let { if (it > 0L) it else Long.MAX_VALUE }
-                        val cur = player.safeCall(0L) { time }
-                        player.safeCall(Unit) { time = (cur + 10_000L).coerceAtMost(maxLen) }
-                    }
+                val step = currentSeekStepMs
+                queueDebouncedSeekRef?.invoke(step) ?: run {
+                    val maxLen = exoPlayer.safeDurationMs().let { if (it > 0L) it else Long.MAX_VALUE }
+                    exoPlayer.seekTo((exoPlayer.safePositionMs() + step).coerceAtMost(maxLen))
                 }
             },
             actionRewind = {
-                queueDebouncedSeekRef?.invoke(-10_000L) ?: run {
-                    mediaPlayer.let { player ->
-                        val cur = player.safeCall(0L) { time }
-                        player.safeCall(Unit) { time = (cur - 10_000L).coerceAtLeast(0L) }
-                    }
+                val step = currentSeekStepMs
+                queueDebouncedSeekRef?.invoke(-step) ?: run {
+                    exoPlayer.seekTo((exoPlayer.safePositionMs() - step).coerceAtLeast(0L))
                 }
             }
         )
@@ -1097,557 +1302,93 @@ fun ClotubeVideoPlayer(
         sessionManagerRef = sessionManager
         sessionManager.initialize()
         onDispose {
-            if (sessionManagerRef == sessionManager) {
-                sessionManagerRef = null
-            }
+            if (sessionManagerRef == sessionManager) sessionManagerRef = null
             sessionManager.release()
         }
     }
 
-    fun isScreenVisible(): Boolean {
-        return lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-    }
-
-    var isAppForegrounded by remember {
-        mutableStateOf(isScreenVisible())
-    }
-
     var internalFullscreen by remember(isInitiallyFullscreen) { mutableStateOf(isInitiallyFullscreen) }
-    LaunchedEffect(isFullscreen) {
-        internalFullscreen = isFullscreen
-    }
+    LaunchedEffect(isFullscreen) { internalFullscreen = isFullscreen }
     val currentFullscreen = if (onFullscreenChanged != null) isFullscreen else internalFullscreen
     var areControlsVisible by remember { mutableStateOf(true) }
-    var isPlaying by remember(mediaPlayer) { mutableStateOf(mediaPlayer.safeCall(false) { isPlaying }) }
-    var isBuffering by remember(mediaPlayer) { mutableStateOf(true) }
-    var isSeeking by remember(mediaPlayer) { mutableStateOf(false) }
-    var accumulatedSeekTargetMs by remember(mediaPlayer) { mutableLongStateOf(-1L) }
-    var seekDebounceJob by remember { mutableStateOf<Job?>(null) }
-    var seekWatchdogJob by remember { mutableStateOf<Job?>(null) }
-    var hasEnded by remember(mediaPlayer) { mutableStateOf(false) }
-    var isFirstFrameRendered by remember(mediaPlayer) { mutableStateOf(false) }
-    var vlcVideoLayoutRef by remember { mutableStateOf<VLCVideoLayout?>(null) }
-    var isViewsAttached by remember { mutableStateOf(false) }
-    var autoHideJob by remember { mutableStateOf<Job?>(null) }
 
     val effectiveStartPositionMs = if (startPositionMs > 0L) startPositionMs else initialPositionMs
-    var lastObservedMediaId by remember(mediaPlayer) { mutableStateOf(mediaId) }
+    var lastObservedMediaId by remember(exoPlayer) { mutableStateOf(mediaId) }
     val isTransitioningToNewMedia = (lastObservedMediaId != mediaId)
 
-    // Dynamic Network Handover, 8s Buffer Underrun Stall Watchdog & State
-    var lastValidPositionMs by remember(mediaPlayer) {
-        val curTime = mediaPlayer.safeCall(0L) { time }
-        mutableLongStateOf(if (curTime > 0L) curTime else effectiveStartPositionMs)
-    }
-    var currentPositionMs by remember(mediaPlayer) {
-        val curTime = mediaPlayer.safeCall(0L) { time }
-        mutableLongStateOf(if (curTime > 0L) curTime else effectiveStartPositionMs)
-    }
-    var durationMs by remember(mediaPlayer) {
-        val len = mediaPlayer.safeCall(0L) { length }
-        mutableLongStateOf(if (len > 0L) len else fallbackDurationMs)
-    }
-    var lastValidDurationMs by remember(mediaPlayer) {
-        val len = mediaPlayer.safeCall(0L) { length }
-        mutableLongStateOf(maxOf(len, fallbackDurationMs).coerceAtLeast(0L))
-    }
-    var isPlaybackEnded by remember(mediaPlayer) { mutableStateOf(false) }
-    var hasStartedOnce by remember(mediaPlayer) { mutableStateOf(false) }
+    var lastValidPositionMs by remember(exoPlayer) { mutableLongStateOf(effectiveStartPositionMs) }
+    var currentPositionMs by remember(exoPlayer) { mutableLongStateOf(effectiveStartPositionMs) }
+    var bufferedPositionMs by remember(exoPlayer) { mutableLongStateOf(0L) }
+    var durationMs by remember(exoPlayer) { mutableLongStateOf(fallbackDurationMs.coerceAtLeast(0L)) }
+    var lastValidDurationMs by remember(exoPlayer) { mutableLongStateOf(fallbackDurationMs.coerceAtLeast(0L)) }
+    var isPlaybackEnded by remember(exoPlayer) { mutableStateOf(false) }
+    var hasStartedOnce by remember(exoPlayer) { mutableStateOf(false) }
     var isReconnecting by remember { mutableStateOf(false) }
     var pendingReloadOnReconnect by remember { mutableStateOf(false) }
     var stallWatchdogJob by remember { mutableStateOf<Job?>(null) }
-    var stallRetryCount by remember(mediaPlayer) { mutableIntStateOf(0) }
+    var stallRetryCount by remember(exoPlayer) { mutableIntStateOf(0) }
+    var lastTokenRefreshTimeMs by remember(exoPlayer) { mutableLongStateOf(System.currentTimeMillis()) }
 
-    var currentActiveStreamUrl by remember(mediaPlayer) {
-        mutableStateOf(activeStreamUrl)
+    var activeMediaUri by remember(exoPlayer) { mutableStateOf<Uri?>(null) }
+    var activeMediaItem by remember(exoPlayer) { mutableStateOf<MediaItem?>(null) }
+    var activeResumePosMs by remember(exoPlayer) { mutableLongStateOf(effectiveStartPositionMs) }
+    val fallbackState = remember(mediaId) { EpisodeFallbackState() }
+    val currentFallbackState by rememberUpdatedState(fallbackState)
+    var hasLoggedFirstReady by remember(exoPlayer) { mutableStateOf(false) }
+
+    var userSelectedPlaybackSpeed by remember(exoPlayer) {
+        mutableFloatStateOf(AppSettingsState().defaultSpeed)
     }
-    var currentAccessToken by remember(mediaPlayer) { mutableStateOf("") }
-    var lastTokenRefreshTimeMs by remember(mediaPlayer) {
-        mutableLongStateOf(System.currentTimeMillis())
-    }
-    var proactiveTokenRotationJob by remember(mediaPlayer) {
-        mutableStateOf<Job?>(null)
-    }
+    var currentSpeed by remember(exoPlayer) { mutableFloatStateOf(userSelectedPlaybackSpeed) }
+    var showRemainingTime by rememberSaveable { mutableStateOf(false) }
+    var sequenceUpNextDismissedForMediaId by remember(mediaId) { mutableStateOf(false) }
+    var currentResizeMode by remember(exoPlayer) { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    val currentScale by remember(exoPlayer) { mutableFloatStateOf(1.0f) }
 
-    var userSelectedAudioTrackId by remember(mediaPlayer) { mutableStateOf<Int?>(null) }
-    var userSelectedSpuTrackId by remember(mediaPlayer) { mutableStateOf<Int?>(null) }
-    var currentSpuTrackId by remember(mediaPlayer) { mutableIntStateOf(-1) }
-    var currentAudioTrackId by remember(mediaPlayer) { mutableIntStateOf(-1) }
+    var hasAppliedStickyTracks by remember(exoPlayer) { mutableStateOf(false) }
+    var hasAppliedStickySubtitles by remember(exoPlayer) { mutableStateOf(false) }
+    var hasAppliedStickyAudio by remember(exoPlayer) { mutableStateOf(false) }
+    var userManuallySelectedSubtitles by remember(exoPlayer) { mutableStateOf(false) }
+    var userManuallySelectedAudio by remember(exoPlayer) { mutableStateOf(false) }
+    var trackRevision by remember(exoPlayer) { mutableIntStateOf(0) }
+    var loadedExternalSubtitle by remember(mediaId) { mutableStateOf<LocalSubtitleFile?>(null) }
 
-    // Update cached tracks safely when playing starts
-    LaunchedEffect(mediaId, isBuffering) {
-        if (!isBuffering && !mediaPlayer.isReleased) {
-            currentSpuTrackId = mediaPlayer.safeSpuTrack
-            currentAudioTrackId = mediaPlayer.safeAudioTrack
-        }
-    }
-
-    var userSelectedPlaybackSpeed by remember(mediaPlayer) { mutableFloatStateOf(mediaPlayer.safeCall(1.0f) { rate }.takeIf { it > 0f } ?: 1.0f) }
-    var currentSpeed by remember(mediaPlayer) { mutableFloatStateOf(mediaPlayer.safeCall(1.0f) { rate }.takeIf { it > 0f } ?: 1.0f) }
-    var pendingTrackRestore by remember(mediaPlayer) { mutableStateOf(false) }
-    var hasAppliedStickySubtitles by remember(mediaId) { mutableStateOf(false) }
-    var userManuallySelectedSubtitles by remember(mediaId) { mutableStateOf(false) }
-    var hasAppliedStickyAudio by remember(mediaId) { mutableStateOf(false) }
-    var userManuallySelectedAudio by remember(mediaId) { mutableStateOf(false) }
-    var trackDiscoveryGeneration by remember(mediaId) { mutableIntStateOf(0) }
-
-    // Dedicated Reactive Restoration on Next Episode / ESAdded for Subtitles
-    LaunchedEffect(mediaId, trackDiscoveryGeneration) {
-        if (userManuallySelectedSubtitles) return@LaunchedEffect
-        val prefs = PlaybackTrackPreferences.getTrackPreferences(context)
-        if (!prefs.subtitlesEnabled) {
-            if (mediaPlayer.safeSpuTrack != -1) {
-                mediaPlayer.safeSetSpuTrack(-1)
-            }
-            currentSpuTrackId = -1
-            hasAppliedStickySubtitles = true
-            return@LaunchedEffect
-        }
-
-        val maxAttempts = if (trackDiscoveryGeneration == 0) 15 else 1
-        for (attempt in 0 until maxAttempts) {
-            if (userManuallySelectedSubtitles || mediaPlayer.isReleased) return@LaunchedEffect
-            val rawTracks = mediaPlayer.safeSpuTracks
-                ?.filter { it.id != -1 }
-                ?.map { it.id to (it.name ?: "Track ${it.id}") }
-                .orEmpty()
-
-            if (rawTracks.isNotEmpty()) {
-                val targetTrackId = PlaybackTrackPreferences.findMatchingSubtitleTrackId(rawTracks, prefs)
-                if (targetTrackId != null) {
-                    if (mediaPlayer.safeSpuTrack != targetTrackId) {
-                        mediaPlayer.safeSetSpuTrack(targetTrackId)
-                    }
-                    currentSpuTrackId = targetTrackId
-                    hasAppliedStickySubtitles = true
-                    Log.i("ClotubeTracks", "--> Restored sticky subtitle trackId=$targetTrackId for mediaId=$mediaId")
-                }
-                return@LaunchedEffect
-            }
-            if (attempt < maxAttempts - 1) {
-                delay(350L)
-            }
-        }
+    fun wrapWithLoadedExternalSubtitle(baseSource: MediaSource, localSub: LocalSubtitleFile? = loadedExternalSubtitle): MediaSource {
+        val sub = localSub ?: return baseSource
+        val mimeType = inferLocalSubtitleMimeType(sub.extension)
+        val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(sub.file))
+            .setMimeType(mimeType)
+            .setLanguage("ext")
+            .setLabel(sub.displayName)
+            .setSelectionFlags(MEDIA3_SELECTION_FLAG_DEFAULT)
+            .build()
+        val externalSubSource = SingleSampleMediaSource.Factory(DefaultDataSource.Factory(context))
+            .createMediaSource(subConfig, Media3C.TIME_UNSET)
+        return MergingMediaSource(baseSource, externalSubSource)
     }
 
-    // Dedicated Reactive Restoration on Next Episode / ESAdded for Audio
-    LaunchedEffect(mediaId, trackDiscoveryGeneration) {
-        if (userManuallySelectedAudio) return@LaunchedEffect
-        val prefs = PlaybackTrackPreferences.getTrackPreferences(context)
-        if (prefs.preferredAudioLang.isBlank() && prefs.preferredAudioLabel.isBlank()) return@LaunchedEffect
-
-        val maxAttempts = if (trackDiscoveryGeneration == 0) 15 else 1
-        for (attempt in 0 until maxAttempts) {
-            if (userManuallySelectedAudio || mediaPlayer.isReleased) return@LaunchedEffect
-            val rawTracks = mediaPlayer.safeAudioTracks
-                ?.filter { it.id != -1 }
-                ?.map { it.id to (it.name ?: "Track ${it.id}") }
-                .orEmpty()
-
-            if (rawTracks.isNotEmpty()) {
-                val targetTrackId = PlaybackTrackPreferences.findMatchingAudioTrackId(rawTracks, prefs)
-                if (targetTrackId != null) {
-                    if (mediaPlayer.safeAudioTrack != targetTrackId) {
-                        mediaPlayer.safeSetAudioTrack(targetTrackId)
-                    }
-                    currentAudioTrackId = targetTrackId
-                    hasAppliedStickyAudio = true
-                    Log.i("ClotubeTracks", "--> Restored sticky audio trackId=$targetTrackId for mediaId=$mediaId")
-                }
-                return@LaunchedEffect
-            }
-            if (attempt < maxAttempts - 1) {
-                delay(350L)
-            }
-        }
-    }
-
-    fun restoreTracksIfNeeded(player: MediaPlayer) {
-        if (pendingTrackRestore) {
-            // Ensure LibVLC has parsed the elementary stream tables
-            val availableAudio = player.safeAudioTracks
-            if (!availableAudio.isNullOrEmpty()) {
-                userSelectedAudioTrackId?.let { targetAudioId ->
-                    if (availableAudio.any { it.id == targetAudioId } && player.safeAudioTrack != targetAudioId) {
-                        player.safeSetAudioTrack(targetAudioId)
-                        currentAudioTrackId = targetAudioId
-                        Log.d("ClotubePlayer", "Restored user audio track: $targetAudioId")
-                    }
-                }
-
-                userSelectedSpuTrackId?.let { targetSpuId ->
-                    val availableSpu = player.safeSpuTracks
-                    if (targetSpuId == -1 || availableSpu?.any { it.id == targetSpuId } == true) {
-                        if (player.safeSpuTrack != targetSpuId) {
-                            player.safeSetSpuTrack(targetSpuId)
-                            currentSpuTrackId = targetSpuId
-                            Log.d("ClotubePlayer", "Restored user subtitle track: $targetSpuId")
-                        }
-                    }
-                }
-
-                if (player.safeCall(1.0f) { rate } != userSelectedPlaybackSpeed) {
-                    player.safeCall(Unit) { rate = userSelectedPlaybackSpeed }
-                    currentSpeed = userSelectedPlaybackSpeed
-                    Log.d("ClotubePlayer", "Restored user playback speed: ${userSelectedPlaybackSpeed}x")
-                }
-
-                pendingTrackRestore = false
-            }
-        }
-
-        if (!hasAppliedStickySubtitles || !hasAppliedStickyAudio) {
-            trackDiscoveryGeneration++
-        }
-    }
-
-    // Fast initial in-memory access token priming without blocking launch
-    LaunchedEffect(mediaId) {
-        if (currentAccessToken.isBlank()) {
-            val cached = withContext(Dispatchers.IO) {
-                effectiveTokenRefreshProvider.getValidAccessToken(forceRefresh = false)
-            }
-            if (!cached.isNullOrBlank()) {
-                currentAccessToken = cached
-                lastTokenRefreshTimeMs = System.currentTimeMillis()
-                if (currentActiveStreamUrl.isBlank()) {
-                    currentActiveStreamUrl = effectiveTokenRefreshProvider.buildAuthenticatedStreamUrl(mediaId, cached)
-                }
-            }
-        }
-    }
-
-    // Proactive 45-Minute Background Token Rotation
-    LaunchedEffect(mediaId) {
-        proactiveTokenRotationJob?.cancel()
-        proactiveTokenRotationJob = launch {
-            while (isActive) {
-                delay(45 * 60 * 1000L) // 45 minutes
-                Log.d("ClotubePlayer", "Proactive 45-minute token rotation triggered for $mediaId")
-                val freshToken = effectiveTokenRefreshProvider.refreshAccessToken()
-                if (!freshToken.isNullOrBlank()) {
-                    currentAccessToken = freshToken
-                    lastTokenRefreshTimeMs = System.currentTimeMillis()
-                    val newUrl = effectiveTokenRefreshProvider.buildAuthenticatedStreamUrl(mediaId, freshToken)
-                    currentActiveStreamUrl = newUrl
-                    Log.i("ClotubePlayer", "Proactively rotated token and updated currentActiveStreamUrl at 45m mark")
-                }
-            }
-        }
-    }
-
-    fun softReloadStream(forceTokenRefresh: Boolean = false) {
-        if (isReconnecting) return
-        isReconnecting = true
-        isBuffering = true
-        stallWatchdogJob?.cancel()
-        stallWatchdogJob = null
-
-        coroutineScope.launch {
-            try {
-                val now = System.currentTimeMillis()
-                val elapsedSinceRefresh = now - lastTokenRefreshTimeMs
-                val needsTokenRefresh = currentAccessToken.isBlank() || elapsedSinceRefresh > 50 * 60 * 1000L
-
-                if (needsTokenRefresh) {
-                    Log.d("ClotubePlayer", "Executing token refresh in softReloadStream (elapsed=${elapsedSinceRefresh}ms, force=$forceTokenRefresh)")
-                    val freshToken = withContext(Dispatchers.IO) {
-                        if (forceTokenRefresh || elapsedSinceRefresh > 50 * 60 * 1000L) {
-                            effectiveTokenRefreshProvider.refreshAccessToken()
-                        } else {
-                            effectiveTokenRefreshProvider.getValidAccessToken(forceRefresh = false)
-                        }
-                    }
-                    if (!freshToken.isNullOrBlank()) {
-                        currentAccessToken = freshToken
-                        lastTokenRefreshTimeMs = System.currentTimeMillis()
-                        val newUrl = effectiveTokenRefreshProvider.buildAuthenticatedStreamUrl(currentMediaId, freshToken)
-                        currentActiveStreamUrl = newUrl
-                        Log.i("ClotubePlayer", "Successfully refreshed token reactive in softReloadStream")
-                    }
-                }
-
-                val resumeMs = lastValidPositionMs.coerceAtLeast(0L)
-                val resumeSec = (resumeMs / 1000L).coerceAtLeast(0L)
-                Log.d("ClotubePlayer", "softReloadStream() at resumeMs=$resumeMs, resumeSec=$resumeSec, userIntendedToPlay=$userIntendedToPlay")
-
-                // Capture active tracks before any stream reload as fallback
-                if (userSelectedAudioTrackId == null && mediaPlayer.safeAudioTrack != -1) {
-                    userSelectedAudioTrackId = mediaPlayer.safeAudioTrack
-                }
-                if (userSelectedSpuTrackId == null && mediaPlayer.safeSpuTrack != -1) {
-                    userSelectedSpuTrackId = mediaPlayer.safeSpuTrack
-                }
-                pendingTrackRestore = true
-
-                val reloadCallback = currentOnReloadMedia
-                if (reloadCallback != null) {
-                    reloadCallback.invoke(resumeMs)
-                    if (!userIntendedToPlay) {
-                        mediaPlayer.safeCall(Unit) { pause() }
-                    }
-                    isReconnecting = false
-                } else {
-                    val downloadRepo = com.clotube.app.data.DownloadRepository(context)
-                    val localFile = withContext(Dispatchers.IO) { downloadRepo.resolveVerifiedOfflineFile(currentMediaId) }
-                    if (localFile != null && localFile.exists()) {
-                        val nativeVlc = mediaPlayer.safeCall(null) { libVLC }
-                        if (nativeVlc != null) {
-                            mediaPlayer.safeCall(Unit) { stop() }
-                            val media = Media(nativeVlc, Uri.fromFile(localFile)).apply {
-                                addOption(":file-caching=1500")
-                                addOption(":clock-jitter=0")
-                                addOption(":clock-synchro=0")
-                                if (resumeMs > 3000L) {
-                                    addOption(":start-time=${resumeMs / 1000L}")
-                                }
-                                applyClotubeMediaOptions(resumeSec)
-                                val subScale = PlaybackTrackPreferences.getTrackPreferences(context).subtitleScalePercent
-                                addOption(":sub-text-scale=$subScale")
-                                setHWDecoderEnabled(true, true)
-                            }
-                            try {
-                                mediaPlayer.safeCall(Unit) { this.media = media }
-                            } finally {
-                                try { media.release() } catch (_: Throwable) {}
-                            }
-
-                            if (userIntendedToPlay && isScreenVisible()) {
-                                requestPlaybackAudioFocus()
-                                mediaPlayer.safeCall(Unit) { play() }
-                            } else {
-                                mediaPlayer.safeCall(Unit) { pause() }
-                            }
-                        }
-                    } else {
-                        val streamUrl = currentActiveStreamUrl.ifBlank {
-                            activeStreamUrl.ifBlank {
-                                mediaPlayer.safeCall("") { media?.uri?.toString().orEmpty() }
-                            }
-                        }
-                        val nativeVlc = mediaPlayer.safeCall(null) { libVLC }
-                        if (streamUrl.isNotBlank() && nativeVlc != null) {
-                            mediaPlayer.safeCall(Unit) { stop() }
-                            val media = Media(nativeVlc, Uri.parse(streamUrl)).apply {
-                                addOption(":network-caching=2000")
-                                addOption(":file-caching=2000")
-                                addOption(":http-reconnect")
-                                addOption(":clock-jitter=0")
-                                addOption(":clock-synchro=0")
-                                if (currentAccessToken.isNotBlank()) {
-                                    addOption(":http-header=Authorization: Bearer $currentAccessToken")
-                                }
-                                if (resumeMs > 3000L) {
-                                    addOption(":start-time=${resumeMs / 1000L}")
-                                }
-                                applyClotubeMediaOptions(resumeSec)
-                                val subScale = PlaybackTrackPreferences.getTrackPreferences(context).subtitleScalePercent
-                                addOption(":sub-text-scale=$subScale")
-                                setHWDecoderEnabled(true, true)
-                            }
-                            try {
-                                mediaPlayer.safeCall(Unit) { this.media = media }
-                            } finally {
-                                try { media.release() } catch (_: Throwable) {}
-                            }
-
-                            if (userIntendedToPlay && isScreenVisible()) {
-                                requestPlaybackAudioFocus()
-                                mediaPlayer.safeCall(Unit) { play() }
-                            } else {
-                                mediaPlayer.safeCall(Unit) { pause() }
-                            }
-                        }
-                    }
-                    isReconnecting = false
-                }
-            } catch (e: Exception) {
-                Log.e("ClotubePlayer", "Error during softReloadStream: ${e.message}", e)
-                isReconnecting = false
-            }
-        }
-    }
-
-    fun softReloadAtPosition(targetMs: Long) {
-        lastValidPositionMs = targetMs.coerceAtLeast(0L)
-        currentPositionMs = targetMs.coerceAtLeast(0L)
-        softReloadStream(forceTokenRefresh = false)
-    }
-
-    val networkMonitor = remember {
-        NetworkMonitor(
-            context = context,
-            hasRenderedFirstFrame = { isFirstFrameRendered }
-        ) {
-            Log.d("ClotubePlayer", "onNetworkHandover callback: pendingReload=$pendingReloadOnReconnect, userIntendedToPlay=$userIntendedToPlay, isEnded=$hasEnded")
-            if (isFirstFrameRendered && (pendingReloadOnReconnect || (userIntendedToPlay && !hasEnded))) {
-                pendingReloadOnReconnect = false
-                softReloadStream(forceTokenRefresh = false)
-            }
-        }
-    }
-
-    // 1. LIFECYCLE CONTROLLER: Intercept backgrounding and stop playback leaks
-    DisposableEffect(lifecycleOwner, mediaPlayer) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START -> {
-                    isAppForegrounded = true
-                }
-                Lifecycle.Event.ON_PAUSE -> {
-                    isAppForegrounded = false
-                    stallWatchdogJob?.cancel()
-                    stallWatchdogJob = null
-                    seekDebounceJob?.cancel()
-                    seekDebounceJob = null
-                    seekWatchdogJob?.cancel()
-                    seekWatchdogJob = null
-                    isBuffering = false
-                    mediaPlayer.safeCall(Unit) {
-                        if (isPlaying) pause()
-                    }
-                    val pauseTime = mediaPlayer.safeCall(0L) { time }
-                    val pauseDur = mediaPlayer.safeCall(0L) { length }
-                    if (pauseTime > 0L) lastValidPositionMs = pauseTime
-                    if (pauseDur > 0L) {
-                        durationMs = pauseDur
-                        lastValidDurationMs = maxOf(lastValidDurationMs, pauseDur)
-                    }
-                    currentOnPlaybackPauseOrStop?.invoke(pauseTime, pauseDur, lastValidPositionMs, lastValidDurationMs)
-                    isPlaying = false
-                    bluetoothAudioKeepAlive.stop()
-                }
-                Lifecycle.Event.ON_STOP -> {
-                    isAppForegrounded = false
-                    stallWatchdogJob?.cancel()
-                    stallWatchdogJob = null
-                    seekDebounceJob?.cancel()
-                    seekDebounceJob = null
-                    seekWatchdogJob?.cancel()
-                    seekWatchdogJob = null
-                    isBuffering = false
-                    val preStopTime = mediaPlayer.safeCall(0L) { time }
-                    val preStopDur = mediaPlayer.safeCall(0L) { length }
-                    mediaPlayer.safeCall(Unit) {
-                        if (isPlaying) pause()
-                    }
-                    val stopTime = preStopTime.takeIf { it > 0L }
-                        ?: mediaPlayer.safeCall(lastValidPositionMs) { time.coerceAtLeast(0L) }
-                    if (stopTime > 0L) lastValidPositionMs = stopTime
-                    if (preStopDur > 0L) {
-                        durationMs = preStopDur
-                        lastValidDurationMs = maxOf(lastValidDurationMs, preStopDur)
-                    }
-                    currentOnPlaybackPauseOrStop?.invoke(preStopTime, preStopDur, lastValidPositionMs, lastValidDurationMs)
-                    isPlaying = false
-                    sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = lastValidPositionMs)
-                    effectiveAudioFocusManager.cancelPendingResume()
-                    abandonPlaybackAudioFocus()
-                    bluetoothAudioKeepAlive.stop()
-                    if (isViewsAttached) {
-                        mediaPlayer.safeCall(Unit) { detachViews() }
-                        isViewsAttached = false
-                    }
-                }
-                Lifecycle.Event.ON_RESUME -> {
-                    isAppForegrounded = true
-                    bluetoothAudioKeepAlive.start()
-                    val resumePlaying = mediaPlayer.safeCall(false) { isPlaying }
-                    val resumeTime = mediaPlayer.safeCall(0L) { time }
-                    sessionManager.updatePlaybackState(isPlaying = resumePlaying, currentPositionMs = resumeTime)
-                    vlcVideoLayoutRef?.let { layout ->
-                        layout.post {
-                            mediaPlayer.safeCall(Unit) {
-                                if (!isViewsAttached && layout.width > 0 && layout.height > 0) {
-                                    try {
-                                        attachViews(layout, null, false, true)
-                                        videoScale = MediaPlayer.ScaleType.SURFACE_BEST_FIT
-                                        aspectRatio = "16:9"
-                                        updateVideoSurfaces()
-                                        isViewsAttached = true
-                                        onSurfaceReady?.invoke()
-                                        // Nudge decoder to refresh the current video frame on the newly attached surface
-                                        val currentPos = time
-                                        if (currentPos > 0L) {
-                                            time = currentPos
-                                        }
-                                    } catch (_: Exception) {}
-                                } else if (isViewsAttached && layout.width > 0 && layout.height > 0) {
-                                    try {
-                                        updateVideoSurfaces()
-                                        onSurfaceReady?.invoke()
-                                    } catch (_: Exception) {}
-                                }
-                            }
-                        }
-                    }
-                }
-                Lifecycle.Event.ON_DESTROY -> {
-                    isAppForegrounded = false
-                    stallWatchdogJob?.cancel()
-                    stallWatchdogJob = null
-                    seekDebounceJob?.cancel()
-                    seekDebounceJob = null
-                    seekWatchdogJob?.cancel()
-                    seekWatchdogJob = null
-                    effectiveAudioFocusManager.cancelPendingResume()
-                    abandonPlaybackAudioFocus()
-                    bluetoothAudioKeepAlive.release()
-                    if (isViewsAttached) {
-                        mediaPlayer.safeCall(Unit) { detachViews() }
-                        isViewsAttached = false
-                    }
-                    mediaPlayer.safeCall(Unit) { stop() }
-                    isPlaying = false
-                }
-                else -> Unit
-            }
-        }
-
-        lifecycleOwner.lifecycle.addObserver(observer)
-
-        onDispose {
-            val disposePos = mediaPlayer.safeCall(0L) { time }
-            val disposeDur = mediaPlayer.safeCall(0L) { length }
-            if (disposePos > 0L) lastValidPositionMs = disposePos
-            if (disposeDur > 0L) {
-                durationMs = disposeDur
-                lastValidDurationMs = maxOf(lastValidDurationMs, disposeDur)
-            }
-            currentOnPlaybackPauseOrStop?.invoke(disposePos, disposeDur, lastValidPositionMs, lastValidDurationMs)
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            effectiveAudioFocusManager.cancelPendingResume()
-            abandonPlaybackAudioFocus()
-            bluetoothAudioKeepAlive.release()
-            seekDebounceJob?.cancel()
-            seekDebounceJob = null
-            seekWatchdogJob?.cancel()
-            seekWatchdogJob = null
-            if (isViewsAttached) {
-                mediaPlayer.safeCall(Unit) { detachViews() }
-                isViewsAttached = false
-            }
-            mediaPlayer.safeCall(Unit) { stop() }
-        }
-    }
-
-    LaunchedEffect(isPlaying) {
-        if (isPlaying) {
-            requestPlaybackAudioFocus()
-        }
-        val pos = mediaPlayer.safeCall(currentPositionMs) { time }
-        sessionManager.updatePlaybackState(isPlaying = isPlaying, currentPositionMs = pos)
-        currentOnIsPlayingChanged?.invoke(isPlaying)
-    }
-
-    var isFloatingNextDismissed by remember(mediaPlayer) { mutableStateOf(false) }
-
-    // Measured track width for pixel-perfect thumb and preview alignment
-    var trackWidthPx by remember { mutableFloatStateOf(0f) }
-
-    // 1. Local dragging state isolation: decouples slider thumb & timestamps from LibVLC TimeChanged events
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    fun lockSeekingWithSafetyTimeout() {
+        isSeeking = true
+        seekSafetyUnlockJob?.cancel()
+        seekSafetyUnlockJob = coroutineScope.launch {
+            delay(3_000L)
+            if (isSeeking && accumulatedSeekTargetMs < 0L) {
+                isSeeking = false
+            }
+        }
+    }
+
+    fun unlockSeeking() {
+        seekSafetyUnlockJob?.cancel()
+        seekSafetyUnlockJob = null
+        if (accumulatedSeekTargetMs < 0L) {
+            isSeeking = false
+            seekWatchdogJob?.cancel()
+        }
+    }
 
     val resetUiState: (Long, Long) -> Unit = { posMs, durMs ->
         isBuffering = true
@@ -1659,6 +1400,8 @@ fun ClotubeVideoPlayer(
         seekDebounceJob = null
         seekWatchdogJob?.cancel()
         seekWatchdogJob = null
+        seekSafetyUnlockJob?.cancel()
+        seekSafetyUnlockJob = null
         stallWatchdogJob?.cancel()
         stallWatchdogJob = null
         stallRetryCount = 0
@@ -1666,367 +1409,511 @@ fun ClotubeVideoPlayer(
         hasEnded = false
         hasStartedOnce = false
         isFirstFrameRendered = false
+        hasRenderedFirstFrame = false
+        hasLoggedFirstReady = false
+        currentFallbackState.reset()
         userIntendedToPlay = true
         pendingReloadOnReconnect = false
-        isFloatingNextDismissed = false
         currentPositionMs = posMs.coerceAtLeast(0L)
         lastValidPositionMs = posMs.coerceAtLeast(0L)
+        bufferedPositionMs = 0L
         durationMs = durMs.coerceAtLeast(0L)
         lastValidDurationMs = maxOf(durMs, currentFallbackDurationMs, 0L)
     }
 
-    // Synchronize LibVLC Events across episode transitions (never detachViews on mediaId change)
-    val playerEventListener = remember(mediaPlayer) {
-        MediaPlayer.EventListener { event ->
-            when (event.type) {
-                MediaPlayer.Event.Opening -> {
-                    isBuffering = true
-                    if (!isScreenVisible()) {
-                        mediaPlayer.safeCall(Unit) { pause() }
-                        isPlaying = false
+    LaunchedEffect(onBindResetUi) {
+        onBindResetUi?.invoke(resetUiState)
+    }
+
+    fun applyStickyTrackPreferences(tracks: Tracks) {
+        if (hasAppliedStickyTracks) return
+        val audioOptions = extractMedia3Tracks(tracks, MEDIA3_TRACK_TYPE_AUDIO)
+        val textOptions = extractMedia3Tracks(tracks, MEDIA3_TRACK_TYPE_TEXT)
+        if (audioOptions.isEmpty() && textOptions.isEmpty()) return
+
+        coroutineScope.launch {
+            val prefs = withContext(Dispatchers.IO) {
+                PlaybackTrackPreferences.getTrackPreferences(context)
+            }
+            val settingsSnap = withContext(Dispatchers.IO) {
+                AppSettingsPreferences.getSnapshot(context)
+            }
+            if (isPlayerDisposed) return@launch
+
+            val paramsBuilder = exoPlayer.trackSelectionParameters.buildUpon()
+            var changed = false
+
+            if (!hasAppliedStickySubtitles && !userManuallySelectedSubtitles) {
+                val hasStickySubtitleRule = prefs.preferredSubtitleLabel.isNotBlank() ||
+                    prefs.preferredSubtitleLang.isNotBlank() ||
+                    prefs.preferredSubtitleIndex >= 0
+                if (hasStickySubtitleRule) {
+                    if (!prefs.subtitlesEnabled) {
+                        paramsBuilder
+                            .clearOverridesOfType(MEDIA3_TRACK_TYPE_TEXT)
+                            .setTrackTypeDisabled(MEDIA3_TRACK_TYPE_TEXT, true)
+                        changed = true
+                        hasAppliedStickySubtitles = true
+                    } else if (textOptions.isNotEmpty()) {
+                        val rawPairs = textOptions.map { it.flatIndex to it.name }
+                        val matchedIndex = PlaybackTrackPreferences.findMatchingSubtitleTrackId(rawPairs, prefs)
+                        if (matchedIndex == -1) {
+                            paramsBuilder
+                                .clearOverridesOfType(MEDIA3_TRACK_TYPE_TEXT)
+                                .setTrackTypeDisabled(MEDIA3_TRACK_TYPE_TEXT, true)
+                            changed = true
+                            hasAppliedStickySubtitles = true
+                        } else if (matchedIndex != null) {
+                            textOptions.firstOrNull { it.flatIndex == matchedIndex }?.let { opt ->
+                                paramsBuilder
+                                    .setTrackTypeDisabled(MEDIA3_TRACK_TYPE_TEXT, false)
+                                    .setOverrideForType(TrackSelectionOverride(opt.mediaTrackGroup, opt.trackIndex))
+                                changed = true
+                                hasAppliedStickySubtitles = true
+                            }
+                        }
+                    }
+                } else {
+                    when (settingsSnap.defaultSubtitleState) {
+                        AppSettingsState.SUBTITLE_OFF -> {
+                            paramsBuilder
+                                .clearOverridesOfType(MEDIA3_TRACK_TYPE_TEXT)
+                                .setTrackTypeDisabled(MEDIA3_TRACK_TYPE_TEXT, true)
+                            changed = true
+                            hasAppliedStickySubtitles = true
+                        }
+                        AppSettingsState.SUBTITLE_ON -> {
+                            if (textOptions.isNotEmpty()) {
+                                val targetOpt = textOptions.firstOrNull {
+                                    matchesPreferredAudioLanguageCode(it.name, it.language, "en")
+                                } ?: textOptions.first()
+                                paramsBuilder
+                                    .setTrackTypeDisabled(MEDIA3_TRACK_TYPE_TEXT, false)
+                                    .setOverrideForType(TrackSelectionOverride(targetOpt.mediaTrackGroup, targetOpt.trackIndex))
+                                changed = true
+                                hasAppliedStickySubtitles = true
+                            }
+                        }
+                        else -> {
+                            if (!prefs.subtitlesEnabled) {
+                                paramsBuilder
+                                    .clearOverridesOfType(MEDIA3_TRACK_TYPE_TEXT)
+                                    .setTrackTypeDisabled(MEDIA3_TRACK_TYPE_TEXT, true)
+                                changed = true
+                                hasAppliedStickySubtitles = true
+                            } else if (textOptions.isNotEmpty()) {
+                                hasAppliedStickySubtitles = true
+                            }
+                        }
                     }
                 }
-                MediaPlayer.Event.Buffering -> {
-                    val percent = event.buffering
-                    // Buffer Underrun Stall Watchdog (Strictly guarded for mid-stream drops only)
-                    if (percent < 100f) {
-                        isBuffering = true
+            }
+
+            if (!hasAppliedStickyAudio && !userManuallySelectedAudio && audioOptions.isNotEmpty()) {
+                if (prefs.preferredAudioLang.isBlank() && prefs.preferredAudioLabel.isBlank()) {
+                    val preferredCode = settingsSnap.preferredAudioLanguage
+                    val matchedOpt = if (preferredCode != AppSettingsState.AUDIO_AUTO) {
+                        audioOptions.firstOrNull { opt ->
+                            matchesPreferredAudioLanguageCode(opt.name, opt.language, preferredCode)
+                        }
+                    } else {
+                        null
+                    }
+                    if (matchedOpt != null) {
+                        paramsBuilder.setOverrideForType(TrackSelectionOverride(matchedOpt.mediaTrackGroup, matchedOpt.trackIndex))
+                        changed = true
+                    }
+                    hasAppliedStickyAudio = true
+                } else {
+                    val rawPairs = audioOptions.map { it.flatIndex to it.name }
+                    val matchedIndex = PlaybackTrackPreferences.findMatchingAudioTrackId(rawPairs, prefs)
+                    if (matchedIndex != null) {
+                        audioOptions.firstOrNull { it.flatIndex == matchedIndex }?.let { opt ->
+                            paramsBuilder.setOverrideForType(TrackSelectionOverride(opt.mediaTrackGroup, opt.trackIndex))
+                            changed = true
+                            hasAppliedStickyAudio = true
+                        }
+                    } else {
+                        hasAppliedStickyAudio = true
+                    }
+                }
+            }
+
+            if (changed) {
+                exoPlayer.trackSelectionParameters = paramsBuilder.build()
+                trackRevision++
+            }
+            if (hasAppliedStickySubtitles && hasAppliedStickyAudio) {
+                hasAppliedStickyTracks = true
+            }
+        }
+    }
+
+    fun softReloadStream(forceTokenRefresh: Boolean = false, overridePositionMs: Long? = null) {
+        if (isReconnecting || isPlayerDisposed) return
+        isReconnecting = true
+        isBuffering = true
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
+
+        coroutineScope.launch {
+            try {
+                if (forceTokenRefresh) {
+                    withContext(Dispatchers.IO) {
+                        effectiveTokenRefreshProvider.refreshAccessToken()
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { ClotubeApp.cachedBearerToken = it }
+                    }
+                    lastTokenRefreshTimeMs = System.currentTimeMillis()
+                }
+                val item = activeMediaItem ?: run {
+                    val (uri, _) = withContext(Dispatchers.IO) { currentResolveUriAndStartPos() }
+                    activeMediaUri = uri
+                    buildMediaItemWithSubtitles(currentMediaId, uri, currentExternalSubtitles).also {
+                        activeMediaItem = it
+                    }
+                }
+                val resumeMs = (overridePositionMs ?: lastValidPositionMs).coerceAtLeast(0L)
+                val baseSource = ClotubeMedia3Factory.createProgressiveMediaSource(
+                    item = item,
+                    dataSourceFactory = dataSourceFactory,
+                    useFfmpegExtractor = !currentFallbackState.usedExtractorFallback
+                )
+                val source = wrapWithLoadedExternalSubtitle(baseSource)
+                withContext(Dispatchers.Main) {
+                    if (isPlayerDisposed) return@withContext
+                    exoPlayer.stop()
+                    exoPlayer.clearMediaItems()
+                    exoPlayer.setMediaSource(source, resumeMs)
+                    exoPlayer.setPlaybackSpeed(userSelectedPlaybackSpeed)
+                    exoPlayer.prepare()
+                    val shouldPlay = userIntendedToPlay && isScreenVisible()
+                    if (shouldPlay) requestPlaybackAudioFocus()
+                    exoPlayer.playWhenReady = shouldPlay
+                }
+            } catch (e: Exception) {
+                Log.e(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "softReloadStream failed: ${e.message}", e)
+            } finally {
+                isReconnecting = false
+            }
+        }
+    }
+
+    fun softReloadAtPosition(targetMs: Long) {
+        val safeTarget = targetMs.coerceAtLeast(0L)
+        lastValidPositionMs = safeTarget
+        currentPositionMs = safeTarget
+        softReloadStream(forceTokenRefresh = false, overridePositionMs = safeTarget)
+    }
+
+    val networkMonitor = remember {
+        NetworkMonitor(
+            context = context,
+            hasRenderedFirstFrame = { isFirstFrameRendered }
+        ) {
+            if (isFirstFrameRendered && (pendingReloadOnReconnect || (userIntendedToPlay && !hasEnded))) {
+                pendingReloadOnReconnect = false
+                softReloadStream(forceTokenRefresh = false)
+            }
+        }
+    }
+
+    // Main ExoPlayer listener (session-scoped so episode swaps never tear down ExoPlayer)
+    DisposableEffect(exoPlayer) {
+        networkMonitor.register()
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = (playbackState == Player.STATE_BUFFERING)
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> {
                         if (isFirstFrameRendered && lastValidPositionMs > 0L && userIntendedToPlay && stallWatchdogJob == null && stallRetryCount < 1) {
                             stallWatchdogJob = coroutineScope.launch {
                                 delay(25_000L)
                                 if (isBuffering && networkMonitor.isConnected && isFirstFrameRendered && lastValidPositionMs > 0L) {
                                     stallRetryCount++
-                                    Log.w("ClotubePlayer", "Buffer underrun stall watchdog triggered (25s freeze). Soft reloading stream...")
+                                    Log.w(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "Buffer stall watchdog (25s); reloading stream")
                                     softReloadStream(forceTokenRefresh = false)
                                 }
                             }
                         }
-                    } else {
+                    }
+                    Player.STATE_READY -> {
                         stallWatchdogJob?.cancel()
                         stallWatchdogJob = null
-                        isBuffering = false
-                        if (accumulatedSeekTargetMs < 0L) {
-                            isSeeking = false
-                            seekWatchdogJob?.cancel()
+                        stallRetryCount = 0
+                        unlockSeeking()
+                        val dur = exoPlayer.safeDurationMs()
+                        if (dur > 0L) {
+                            durationMs = dur
+                            lastValidDurationMs = maxOf(lastValidDurationMs, dur)
+                        }
+                        if (!hasLoggedFirstReady) {
+                            hasLoggedFirstReady = true
+                            Log.i(
+                                ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                                "STATE_READY mediaId=$currentMediaId isCurrentMediaItemSeekable=${exoPlayer.isCurrentMediaItemSeekable} duration=${exoPlayer.duration}"
+                            )
                         }
                         if (!isScreenVisible()) {
-                            mediaPlayer.safeCall(Unit) { pause() }
+                            exoPlayer.pause()
                             isPlaying = false
-                        } else {
-                            // If the player stalled or paused during initial buffering, ensure it starts playing
-                            val currentlyPlaying = mediaPlayer.safeCall(false) { isPlaying }
-                            if (userIntendedToPlay && !currentlyPlaying) {
-                                requestPlaybackAudioFocus()
-                                mediaPlayer.safeCall(Unit) { play() }
-                            } else if (currentlyPlaying) {
-                                hasStartedOnce = true
-                                isFirstFrameRendered = true
-                            }
+                        } else if (userIntendedToPlay && exoPlayer.playWhenReady) {
+                            requestPlaybackAudioFocus()
                         }
+                        trackRevision++
                     }
-                }
-                MediaPlayer.Event.Playing -> {
-                    trackDiscoveryGeneration++
-                    stallWatchdogJob?.cancel()
-                    stallWatchdogJob = null
-                    if (accumulatedSeekTargetMs < 0L) {
-                        isSeeking = false
-                        seekWatchdogJob?.cancel()
-                    }
-                    // Safety enforcement: If VLC started playing while backgrounded, pause immediately
-                    if (!isScreenVisible()) {
-                        mediaPlayer.safeCall(Unit) { pause() }
-                        isPlaying = false
-                        val curPos = mediaPlayer.safeCall(currentPositionMs) { time }
-                        sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = curPos)
-                    } else {
-                        requestPlaybackAudioFocus()
-                        isPlaying = true
-                        isBuffering = false
-                        isPlaybackEnded = false
-                        hasStartedOnce = true
-                        val curPos = mediaPlayer.safeCall(currentPositionMs) { time }
-                        val curLen = mediaPlayer.safeCall(0L) { length }
-                        if (curPos > 0L) {
-                            isFirstFrameRendered = true
-                            lastValidPositionMs = curPos
-                        }
-                        if (curLen > 0L) {
-                            durationMs = curLen
-                            lastValidDurationMs = maxOf(lastValidDurationMs, curLen)
-                        }
-                        currentOnPlaybackTimeUpdated?.invoke(lastValidPositionMs, lastValidDurationMs)
-                        sessionManager.updatePlaybackState(isPlaying = true, currentPositionMs = curPos)
-                        if (!isViewsAttached) {
-                            vlcVideoLayoutRef?.let { layout ->
-                                if (layout.width > 0 && layout.height > 0) {
-                                    mediaPlayer.safeCall(Unit) {
-                                        attachViews(layout, null, false, true)
-                                        videoScale = MediaPlayer.ScaleType.SURFACE_BEST_FIT
-                                        aspectRatio = "16:9"
-                                    }
-                                    isViewsAttached = true
-                                }
-                            }
-                        }
-                        mediaPlayer.safeCall(Unit) { updateVideoSurfaces() }
-                        currentSpuTrackId = mediaPlayer.safeSpuTrack
-                        currentAudioTrackId = mediaPlayer.safeAudioTrack
-                    }
-                }
-                MediaPlayer.Event.Paused -> {
-                    isPlaying = false
-                    isBuffering = false
-                    stallWatchdogJob?.cancel()
-                    stallWatchdogJob = null
-                    val curPos = mediaPlayer.safeCall(0L) { time }
-                    val curLen = mediaPlayer.safeCall(0L) { length }
-                    if (curPos > 0L) lastValidPositionMs = curPos
-                    if (curLen > 0L) {
-                        durationMs = curLen
-                        lastValidDurationMs = maxOf(lastValidDurationMs, curLen)
-                    }
-                    currentOnPlaybackPauseOrStop?.invoke(curPos, curLen, lastValidPositionMs, lastValidDurationMs)
-                    sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = curPos.takeIf { it > 0L } ?: lastValidPositionMs)
-                }
-                MediaPlayer.Event.Stopped -> {
-                    isPlaying = false
-                    isBuffering = false
-                    stallWatchdogJob?.cancel()
-                    stallWatchdogJob = null
-                    val curPos = mediaPlayer.safeCall(0L) { time }
-                    val curLen = mediaPlayer.safeCall(0L) { length }
-                    if (curPos > 0L) lastValidPositionMs = curPos
-                    if (curLen > 0L) {
-                        durationMs = curLen
-                        lastValidDurationMs = maxOf(lastValidDurationMs, curLen)
-                    }
-                    currentOnPlaybackPauseOrStop?.invoke(curPos, curLen, lastValidPositionMs, lastValidDurationMs)
-                    sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = curPos.takeIf { it > 0L } ?: lastValidPositionMs)
-                }
-                MediaPlayer.Event.TimeChanged -> {
-                    stallWatchdogJob?.cancel()
-                    stallWatchdogJob = null
-                    stallRetryCount = 0
-                    isBuffering = false
-                    if (event.timeChanged > 0L) {
-                        lastValidPositionMs = event.timeChanged
-                        val curLen = mediaPlayer.safeCall(0L) { length }
-                        if (curLen > 0L) {
-                            durationMs = curLen
-                            lastValidDurationMs = maxOf(lastValidDurationMs, curLen)
-                        }
-                        currentOnPlaybackTimeUpdated?.invoke(lastValidPositionMs, lastValidDurationMs)
-                        isPlaying = true
-                        hasStartedOnce = true
-                        isFirstFrameRendered = true
-                        if (pendingTrackRestore) {
-                            restoreTracksIfNeeded(mediaPlayer)
-                            currentSpuTrackId = mediaPlayer.safeSpuTrack
-                            currentAudioTrackId = mediaPlayer.safeAudioTrack
-                        } else if (!hasAppliedStickySubtitles || !hasAppliedStickyAudio) {
-                            trackDiscoveryGeneration++
-                        }
-                    }
-                    if (isSeeking && (accumulatedSeekTargetMs < 0L)) {
-                        isSeeking = false
-                        seekWatchdogJob?.cancel()
-                    }
-                    // Strictly ignore TimeChanged events while user is dragging the slider or accumulating seek to eliminate jitter
-                    if (!isDragging && accumulatedSeekTargetMs < 0L) {
-                        isFirstFrameRendered = true
-                        currentPositionMs = event.timeChanged.coerceAtLeast(0L)
-                    }
-                }
-                MediaPlayer.Event.PositionChanged -> {
-                    // Strictly ignore PositionChanged while isDragging to prevent slider snap-backs
-                }
-                MediaPlayer.Event.LengthChanged -> {
-                    if (event.lengthChanged > 0L) {
-                        durationMs = event.lengthChanged
-                        lastValidDurationMs = maxOf(lastValidDurationMs, event.lengthChanged)
-                        currentOnPlaybackTimeUpdated?.invoke(lastValidPositionMs, lastValidDurationMs)
-                    }
-                }
-                MediaPlayer.Event.ESAdded,
-                MediaPlayer.Event.Vout -> {
-                    trackDiscoveryGeneration++
-                }
-                MediaPlayer.Event.EndReached,
-                MediaPlayer.Event.EncounteredError -> {
-                    val playerLen = mediaPlayer.safeCall(0L) { length }
-                    val totalDur = maxOf(lastValidDurationMs, durationMs, playerLen, currentFallbackDurationMs).coerceAtLeast(0L)
-                    if (totalDur > 0L) {
-                        lastValidDurationMs = totalDur
-                    }
-                    val isPrematureEof = totalDur > 0L && lastValidPositionMs > 0L && lastValidPositionMs < (totalDur - 15_000L)
-                    Log.d("ClotubePlayer", "Event ${if (event.type == MediaPlayer.Event.EndReached) "EndReached" else "EncounteredError"} for $currentMediaId, totalDur=$totalDur, lastValidPositionMs=$lastValidPositionMs, isPrematureEof=$isPrematureEof, hasStartedOnce=$hasStartedOnce")
-
-                    if (event.type == MediaPlayer.Event.EncounteredError && !hasStartedOnce && !isFirstFrameRendered) {
-                        // Stream failed before rendering first frame; never mark episode as watched
+                    Player.STATE_ENDED -> {
                         stallWatchdogJob?.cancel()
                         stallWatchdogJob = null
-                        isPlaying = false
-                        isPlaybackEnded = false
-                        if (networkMonitor.isConnected && stallRetryCount < 1) {
-                            stallRetryCount++
-                            softReloadStream(forceTokenRefresh = true)
+                        unlockSeeking()
+                        val playerLen = exoPlayer.safeDurationMs()
+                        val totalDur = maxOf(lastValidDurationMs, durationMs, playerLen, currentFallbackDurationMs).coerceAtLeast(0L)
+                        if (totalDur > 0L) lastValidDurationMs = totalDur
+                        val isPrematureEof = totalDur > 0L && lastValidPositionMs > 0L && lastValidPositionMs < (totalDur - 15_000L)
+                        if (isPrematureEof && hasStartedOnce) {
+                            isPlaying = false
+                            isBuffering = true
+                            isPlaybackEnded = false
+                            if (networkMonitor.isConnected) {
+                                softReloadStream(forceTokenRefresh = false)
+                            } else {
+                                pendingReloadOnReconnect = true
+                            }
                         } else {
+                            isPlaying = false
                             isBuffering = false
+                            isPlaybackEnded = true
+                            hasEnded = true
+                            val endPos = exoPlayer.safePositionMs()
+                            sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = endPos)
+                            val hadValidPlayback = hasStartedOnce || isFirstFrameRendered || (totalDur > 0L && lastValidPositionMs >= totalDur * 0.90f)
+                            if (hadValidPlayback) {
+                                currentOnPlaybackEndedWithMetrics?.invoke(lastValidPositionMs, totalDur)
+                            }
+                            currentOnPlaybackEnded?.invoke()
                         }
-                    } else if (isPrematureEof) {
-                        // Premature EOF guard: stream dropped prematurely due to socket reset
-                        stallWatchdogJob?.cancel()
-                        stallWatchdogJob = null
-                        isPlaying = false
-                        isBuffering = true
-                        isPlaybackEnded = false
+                    }
+                    else -> Unit
+                }
+            }
 
-                        if (networkMonitor.isConnected) {
-                            softReloadStream(forceTokenRefresh = false)
-                        } else {
-                            pendingReloadOnReconnect = true
-                            Log.d("ClotubePlayer", "Network lost during premature EOF. Pending reload on reconnect.")
-                        }
-                    } else {
-                        // Genuine playback completion
-                        stallWatchdogJob?.cancel()
-                        stallWatchdogJob = null
-                        isPlaying = false
-                        isBuffering = false
-                        isSeeking = false
-                        seekWatchdogJob?.cancel()
-                        seekWatchdogJob = null
-                        isPlaybackEnded = true
-                        hasEnded = true
-                        val endPos = mediaPlayer.safeCall(currentPositionMs) { time }
-                        sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = endPos)
-                        val hadValidPlayback = hasStartedOnce || isFirstFrameRendered || (totalDur > 0L && lastValidPositionMs >= totalDur * 0.90f)
-                        if (hadValidPlayback) {
-                            currentOnPlaybackEndedWithMetrics?.invoke(lastValidPositionMs, totalDur)
-                        }
-                        currentOnPlaybackEnded?.invoke()
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                if (playing) {
+                    isPlaybackEnded = false
+                    hasStartedOnce = true
+                    isBuffering = false
+                    val pos = exoPlayer.safePositionMs()
+                    val dur = exoPlayer.safeDurationMs()
+                    if (pos > 0L) lastValidPositionMs = pos
+                    if (dur > 0L) {
+                        durationMs = dur
+                        lastValidDurationMs = maxOf(lastValidDurationMs, dur)
+                    }
+                    currentOnPlaybackTimeUpdated?.invoke(lastValidPositionMs, lastValidDurationMs)
+                } else if (exoPlayer.playbackState == Player.STATE_READY) {
+                    val curPos = exoPlayer.safePositionMs()
+                    val curDur = exoPlayer.safeDurationMs()
+                    if (curPos > 0L) lastValidPositionMs = curPos
+                    if (curDur > 0L) {
+                        durationMs = curDur
+                        lastValidDurationMs = maxOf(lastValidDurationMs, curDur)
+                    }
+                    currentOnPlaybackPauseOrStop?.invoke(curPos, curDur, lastValidPositionMs, lastValidDurationMs)
+                }
+                sessionManager.updatePlaybackState(isPlaying = playing, currentPositionMs = exoPlayer.safePositionMs())
+            }
+
+            override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
+                isFirstFrameRendered = true
+                isBuffering = false
+                unlockSeeking()
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                    unlockSeeking()
+                    if (!isDragging && accumulatedSeekTargetMs < 0L) {
+                        val pos = newPosition.positionMs.coerceAtLeast(0L)
+                        currentPositionMs = pos
+                        if (pos > 0L) lastValidPositionMs = pos
                     }
                 }
             }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                trackRevision++
+                applyStickyTrackPreferences(tracks)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val state = currentFallbackState
+                val item = activeMediaItem
+                val uri = activeMediaUri
+                val isRemoteUri = uri != null &&
+                    !uri.scheme.equals("file", ignoreCase = true) &&
+                    !uri.scheme.equals("content", ignoreCase = true)
+                val sanitizedUri = uri?.let { raw ->
+                    val sensitive = setOf("access_token", "key", "signature", "token")
+                    val names = raw.queryParameterNames
+                    if (names.isEmpty()) raw.toString()
+                    else {
+                        val b = raw.buildUpon().clearQuery()
+                        for (n in names) {
+                            b.appendQueryParameter(n, if (n.lowercase() in sensitive) "REDACTED" else raw.getQueryParameter(n))
+                        }
+                        b.build().toString()
+                    }
+                } ?: "null"
+                Log.w(
+                    ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                    "onPlayerError code=${error.errorCodeName} cause=${error.cause?.javaClass?.simpleName}:${error.cause?.message} useFfmpeg=${!state.usedExtractorFallback} isOffline=${!isRemoteUri} uri=$sanitizedUri"
+                )
+                val isLocalFileError = !isRemoteUri && (
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
+                        error.errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION
+                    )
+                val targetPos = exoPlayer.currentPosition.coerceAtLeast(activeResumePosMs)
+
+                val httpError = generateSequence<Throwable>(error) { it.cause }
+                    .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()
+                val isAuthHttpError = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
+                    httpError != null &&
+                    (httpError.responseCode == 401 || httpError.responseCode == 403)
+                val isTransientIoError = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+
+                val isParsingError = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
+                val isFfmpegReadError = error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE
+
+                val isDecoderError = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+
+                // 1. Remote Drive URI: 1-shot 401/403 token refresh or transient IO retry
+                if (isRemoteUri && networkMonitor.isConnected && !state.usedAuthRetry && (isAuthHttpError || isTransientIoError) && item != null) {
+                    state.usedAuthRetry = true
+                    val errorMediaId = currentMediaId
+                    Log.w(
+                        ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                        "Auth/IO retry (${error.errorCodeName}) at ${targetPos}ms for $errorMediaId"
+                    )
+                    coroutineScope.launch {
+                        withContext(Dispatchers.IO) {
+                            effectiveTokenRefreshProvider.refreshAccessToken()
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { ClotubeApp.cachedBearerToken = it }
+                        }
+                        lastTokenRefreshTimeMs = System.currentTimeMillis()
+                        if (isPlayerDisposed || currentMediaId != errorMediaId) return@launch
+                        val retrySource = ClotubeMedia3Factory.createProgressiveMediaSource(
+                            item = item,
+                            dataSourceFactory = dataSourceFactory,
+                            useFfmpegExtractor = !state.usedExtractorFallback
+                        )
+                        exoPlayer.stop()
+                        exoPlayer.clearMediaItems()
+                        exoPlayer.setMediaSource(retrySource, targetPos)
+                        exoPlayer.setPlaybackSpeed(userSelectedPlaybackSpeed)
+                        exoPlayer.prepare()
+                        val shouldPlay = userIntendedToPlay && isScreenVisible()
+                        if (shouldPlay) requestPlaybackAudioFocus()
+                        exoPlayer.playWhenReady = shouldPlay
+                        if (shouldPlay) exoPlayer.play()
+                    }
+                    return
+                }
+
+                // 2. Container / probe / unrecovered FFmpeg read error -> 1-shot DefaultMediaSourceFactory fallback
+                if (!state.usedExtractorFallback && !isLocalFileError && !isAuthHttpError && item != null && (isParsingError || isFfmpegReadError)) {
+                    state.usedExtractorFallback = true
+                    Log.w(
+                        ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                        "Extractor fallback to DefaultMediaSourceFactory (${error.errorCodeName}) at ${targetPos}ms"
+                    )
+                    val fallbackSource = ClotubeMedia3Factory.createProgressiveMediaSource(
+                        item = item,
+                        dataSourceFactory = dataSourceFactory,
+                        useFfmpegExtractor = false
+                    )
+                    exoPlayer.stop()
+                    exoPlayer.clearMediaItems()
+                    exoPlayer.setMediaSource(fallbackSource, targetPos)
+                    exoPlayer.setPlaybackSpeed(userSelectedPlaybackSpeed)
+                    exoPlayer.prepare()
+                    val shouldPlay = userIntendedToPlay && isScreenVisible()
+                    if (shouldPlay) requestPlaybackAudioFocus()
+                    exoPlayer.playWhenReady = shouldPlay
+                    if (shouldPlay) exoPlayer.play()
+                    return
+                }
+
+                // 3. Decoder init / runtime decode error -> 1-shot non-hardware fallback via DecoderManager
+                if (!state.usedDecoderFallback && item != null && isDecoderError) {
+                    state.usedDecoderFallback = true
+                    val isAudioRendererFailure = (error as? ExoPlaybackException)
+                        ?.takeIf { it.type == ExoPlaybackException.TYPE_RENDERER }
+                        ?.let { exoPlayer.getRendererType(it.rendererIndex) == MEDIA3_TRACK_TYPE_AUDIO } == true
+                    if (isAudioRendererFailure) {
+                        decoderManager.selectAudioDecoder(DecoderMode.FFMPEG)
+                    } else {
+                        decoderManager.selectVideoDecoder(DecoderMode.SOFTWARE)
+                    }
+                    Log.w(
+                        ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                        "Decoder fallback (${if (isAudioRendererFailure) "audio=FFMPEG" else "video=SOFTWARE"}, ${error.errorCodeName}) at ${targetPos}ms"
+                    )
+                    val source = ClotubeMedia3Factory.createProgressiveMediaSource(
+                        item = item,
+                        dataSourceFactory = dataSourceFactory,
+                        useFfmpegExtractor = !state.usedExtractorFallback
+                    )
+                    exoPlayer.stop()
+                    exoPlayer.clearMediaItems()
+                    exoPlayer.setMediaSource(source, targetPos)
+                    exoPlayer.setPlaybackSpeed(userSelectedPlaybackSpeed)
+                    exoPlayer.prepare()
+                    val shouldPlay = userIntendedToPlay && isScreenVisible()
+                    if (shouldPlay) requestPlaybackAudioFocus()
+                    exoPlayer.playWhenReady = shouldPlay
+                    if (shouldPlay) exoPlayer.play()
+                    return
+                }
+
+                // 4. Terminal error: stop loading indicators and do not loop
+                Log.e(
+                    ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                    "Terminal playback error (${error.errorCodeName}): ${error.message}",
+                    error
+                )
+                stallWatchdogJob?.cancel()
+                stallWatchdogJob = null
+                unlockSeeking()
+                isBuffering = false
+                isSeeking = false
+                isPlaying = false
+                isPlaybackEnded = false
+                Toast.makeText(context, "Playback error: ${error.errorCodeName}", Toast.LENGTH_SHORT).show()
+            }
         }
-    }
 
-    LaunchedEffect(mediaPlayer, onBindListenerAndReset) {
-        onBindListenerAndReset?.invoke(
-            { mediaPlayer.safeCall(Unit) { setEventListener(playerEventListener) } },
-            resetUiState
-        )
-    }
-
-    // Reset loading state and re-attach event listener whenever mediaId changes
-    LaunchedEffect(mediaPlayer, mediaId) {
-        lastObservedMediaId = mediaId
-        resetUiState(effectiveStartPositionMs, fallbackDurationMs)
-        lastTokenRefreshTimeMs = System.currentTimeMillis()
-        userSelectedAudioTrackId = null
-        userSelectedSpuTrackId = null
-        currentSpuTrackId = -1
-        currentAudioTrackId = -1
-        pendingTrackRestore = false
-        hasAppliedStickySubtitles = false
-        userManuallySelectedSubtitles = false
-        hasAppliedStickyAudio = false
-        userManuallySelectedAudio = false
-        trackDiscoveryGeneration = 0
-        currentActiveStreamUrl = activeStreamUrl
-        mediaPlayer.safeCall(Unit) { setEventListener(playerEventListener) }
-    }
-
-    val safeCurrentPositionMs = if (isTransitioningToNewMedia) effectiveStartPositionMs else currentPositionMs
-    val safeDurationMs = if (isTransitioningToNewMedia) fallbackDurationMs else durationMs
-    val effectiveCurrentPositionMs = if (accumulatedSeekTargetMs >= 0L) accumulatedSeekTargetMs else safeCurrentPositionMs
-
-    val actualFraction = if (safeDurationMs > 0L) {
-        (effectiveCurrentPositionMs.toFloat() / safeDurationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-
-    val displayFraction = if (isDragging) dragFraction else actualFraction
-    val displayedCurrentTimeMs = if (isDragging) {
-        (dragFraction * safeDurationMs).toLong()
-    } else {
-        effectiveCurrentPositionMs
-    }
-
-    val isScrubbing = isDragging
-    val scrubFraction = dragFraction
-    val activeFraction = displayFraction
-    val displayPositionMs = displayedCurrentTimeMs
-
-    LaunchedEffect(title) { isFloatingNextDismissed = false }
-
-    // Volume & Brightness Gesture States with Continuous Float Accumulators
-    val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
-    var currentVolumeInt by remember { mutableIntStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)) }
-    var volumeAccumulator by remember { mutableFloatStateOf(currentVolumeInt.toFloat()) }
-
-    val initialBrightness = remember {
-        val wb = activity?.window?.attributes?.screenBrightness ?: -1f
-        if (wb >= 0f) wb else {
-            val sys = try {
-                Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
-            } catch (e: Exception) { 128 }
-            (sys / 255f).coerceIn(0.1f, 1.0f)
-        }
-    }
-    var currentBrightness by remember { mutableFloatStateOf(initialBrightness) }
-    var brightnessAccumulator by remember { mutableFloatStateOf(initialBrightness) }
-
-    var showGestureOverlay by remember { mutableStateOf(false) }
-    var activeGestureMode by remember { mutableStateOf<PlayerGestureMode?>(null) }
-    var lastLockedGestureMode by remember { mutableStateOf(PlayerGestureMode.BRIGHTNESS) }
-    var gestureIndicatorFraction by remember { mutableFloatStateOf(0f) }
-    var dismissGestureJob by remember { mutableStateOf<Job?>(null) }
-
-    fun scheduleGestureDismiss() {
-        dismissGestureJob?.cancel()
-        dismissGestureJob = coroutineScope.launch {
-            delay(1200)
-            showGestureOverlay = false
-            delay(350) // Wait for AnimatedVisibility exit transition to completely finish
-            activeGestureMode = null // Safe to reset identity only after overlay is completely invisible
-        }
-    }
-
-    // Dialogs & Overlays
-    var showSpeedDialog by remember { mutableStateOf(false) }
-    var showSubtitleDialog by remember { mutableStateOf(false) }
-    var showAudioTrackDialog by remember { mutableStateOf(false) }
-    var showStatsOverlay by remember { mutableStateOf(false) }
-
-    // Dynamic Subtitle Font Scaling & Animated OSD Badge
-    val trackPrefs by PlaybackTrackPreferences.getTrackPreferencesFlow(context)
-        .collectAsState(initial = TrackPreferenceState())
-    var currentSubScale by remember(trackPrefs.subtitleScalePercent) {
-        mutableIntStateOf(trackPrefs.subtitleScalePercent)
-    }
-    var osdBadgeText by remember { mutableStateOf<String?>(null) }
-    var osdDismissJob by remember { mutableStateOf<Job?>(null) }
-
-    fun triggerOsdBadge(text: String) {
-        osdBadgeText = text
-        osdDismissJob?.cancel()
-        osdDismissJob = coroutineScope.launch {
-            kotlinx.coroutines.delay(1500)
-            osdBadgeText = null
-        }
-    }
-
-    // Synchronize LibVLC Events (session-scoped to mediaPlayer so episode switches never detach Surface)
-    DisposableEffect(mediaPlayer) {
-        networkMonitor.register()
-        mediaPlayer.safeCall(Unit) {
-            setEventListener(playerEventListener)
-        }
+        exoPlayer.addListener(listener)
         onDispose {
             isPlayerDisposed = true
-            proactiveTokenRotationJob?.cancel()
-            proactiveTokenRotationJob = null
             networkMonitor.unregister()
             stallWatchdogJob?.cancel()
             stallWatchdogJob = null
@@ -2034,16 +1921,178 @@ fun ClotubeVideoPlayer(
             seekDebounceJob = null
             seekWatchdogJob?.cancel()
             seekWatchdogJob = null
-            mediaPlayer.safeCall(Unit) { setEventListener(null) }
-            mediaPlayer.safeCall(Unit) {
-                if (isPlaying) stop()
-                if (isViewsAttached) {
-                    detachViews()
-                    isViewsAttached = false
-                }
+            seekSafetyUnlockJob?.cancel()
+            seekSafetyUnlockJob = null
+
+            val disposePos = exoPlayer.safePositionMs()
+            val disposeDur = exoPlayer.safeDurationMs()
+            if (disposePos > 0L) lastValidPositionMs = disposePos
+            if (disposeDur > 0L) {
+                durationMs = disposeDur
+                lastValidDurationMs = maxOf(lastValidDurationMs, disposeDur)
             }
-            vlcVideoLayoutRef = null
+            currentOnPlaybackPauseOrStop?.invoke(disposePos, disposeDur, lastValidPositionMs, lastValidDurationMs)
+            currentOnSessionDisposing?.invoke()
+
+            playerViewRef?.player = null
+            playerViewRef = null
+            exoPlayer.removeListener(listener)
+            runCatching { exoPlayer.stop() }
+            runCatching { decoderManager.detach() }
+            runCatching { exoPlayer.release() }
         }
+    }
+
+    // Load stream for active mediaId
+    LaunchedEffect(mediaId) {
+        lastObservedMediaId = mediaId
+        resetUiState(effectiveStartPositionMs, fallbackDurationMs)
+        fallbackState.reset()
+        decoderManager.selectVideoDecoder(DecoderMode.AUTO)
+        decoderManager.selectAudioDecoder(DecoderMode.AUTO)
+        lastTokenRefreshTimeMs = System.currentTimeMillis()
+        hasAppliedStickyTracks = false
+        hasAppliedStickySubtitles = false
+        hasAppliedStickyAudio = false
+        userManuallySelectedSubtitles = false
+        userManuallySelectedAudio = false
+        hasRenderedFirstFrame = false
+        hasLoggedFirstReady = false
+        isBuffering = true
+        trackRevision++
+
+        val (uri, resumePosMs) = withContext(Dispatchers.IO) {
+            currentResolveUriAndStartPos()
+        }
+        if (uri.toString().isBlank()) {
+            isBuffering = false
+            Toast.makeText(context, "Stream link resolution failed", Toast.LENGTH_SHORT).show()
+            return@LaunchedEffect
+        }
+
+        activeMediaUri = uri
+        activeResumePosMs = resumePosMs.coerceAtLeast(0L)
+        currentPositionMs = activeResumePosMs
+        lastValidPositionMs = activeResumePosMs
+
+        val item = buildMediaItemWithSubtitles(mediaId, uri, currentExternalSubtitles)
+        activeMediaItem = item
+        val mediaSource = ClotubeMedia3Factory.createProgressiveMediaSource(
+            item = item,
+            dataSourceFactory = dataSourceFactory,
+            useFfmpegExtractor = true
+        )
+
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        val initialSpeed = withContext(Dispatchers.IO) {
+            AppSettingsPreferences.getSnapshot(context).defaultSpeed.coerceIn(0.5f, 2.0f)
+        }
+        userSelectedPlaybackSpeed = initialSpeed
+        currentSpeed = initialSpeed
+        exoPlayer.setMediaSource(mediaSource, activeResumePosMs)
+        exoPlayer.setPlaybackSpeed(initialSpeed)
+        exoPlayer.prepare()
+        val shouldPlay = isScreenVisible()
+        if (shouldPlay) requestPlaybackAudioFocus()
+        exoPlayer.playWhenReady = shouldPlay
+        currentOnMediaPreparedForId?.invoke(mediaId)
+    }
+
+    // Lifecycle observer (PiP-aware pause/stop/resume)
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            val inPip = isInPipNow()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (!inPip) {
+                        stallWatchdogJob?.cancel()
+                        stallWatchdogJob = null
+                        seekDebounceJob?.cancel()
+                        seekDebounceJob = null
+                        seekWatchdogJob?.cancel()
+                        seekWatchdogJob = null
+                        isBuffering = false
+                        if (exoPlayer.isPlaying) {
+                            exoPlayer.pause()
+                        }
+                        val pauseTime = exoPlayer.safePositionMs()
+                        val pauseDur = exoPlayer.safeDurationMs()
+                        if (pauseTime > 0L) lastValidPositionMs = pauseTime
+                        if (pauseDur > 0L) {
+                            durationMs = pauseDur
+                            lastValidDurationMs = maxOf(lastValidDurationMs, pauseDur)
+                        }
+                        currentOnPlaybackPauseOrStop?.invoke(pauseTime, pauseDur, lastValidPositionMs, lastValidDurationMs)
+                        isPlaying = false
+                        bluetoothAudioKeepAlive.stop()
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (!inPip) {
+                        stallWatchdogJob?.cancel()
+                        stallWatchdogJob = null
+                        seekDebounceJob?.cancel()
+                        seekDebounceJob = null
+                        seekWatchdogJob?.cancel()
+                        seekWatchdogJob = null
+                        isBuffering = false
+                        val preStopTime = exoPlayer.safePositionMs()
+                        val preStopDur = exoPlayer.safeDurationMs()
+                        if (exoPlayer.isPlaying) {
+                            exoPlayer.pause()
+                        }
+                        if (preStopTime > 0L) lastValidPositionMs = preStopTime
+                        if (preStopDur > 0L) {
+                            durationMs = preStopDur
+                            lastValidDurationMs = maxOf(lastValidDurationMs, preStopDur)
+                        }
+                        currentOnPlaybackPauseOrStop?.invoke(preStopTime, preStopDur, lastValidPositionMs, lastValidDurationMs)
+                        isPlaying = false
+                        sessionManager.updatePlaybackState(isPlaying = false, currentPositionMs = lastValidPositionMs)
+                        bluetoothAudioKeepAlive.stop()
+                        playerViewRef?.onPause()
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    bluetoothAudioKeepAlive.start()
+                    playerViewRef?.onResume()
+                    playerViewRef?.let { viewRef ->
+                        if (viewRef.player == null) {
+                            viewRef.player = exoPlayer
+                        }
+                    }
+                    sessionManager.updatePlaybackState(
+                        isPlaying = exoPlayer.isPlaying,
+                        currentPositionMs = exoPlayer.safePositionMs()
+                    )
+                }
+                Lifecycle.Event.ON_DESTROY -> {
+                    stallWatchdogJob?.cancel()
+                    stallWatchdogJob = null
+                    seekDebounceJob?.cancel()
+                    seekDebounceJob = null
+                    seekWatchdogJob?.cancel()
+                    seekWatchdogJob = null
+                    effectiveAudioFocusManager.cancelPendingResume()
+                    abandonPlaybackAudioFocus()
+                    bluetoothAudioKeepAlive.release()
+                    runCatching { exoPlayer.stop() }
+                    isPlaying = false
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(isPlaying) {
+        if (isPlaying) requestPlaybackAudioFocus()
+        sessionManager.updatePlaybackState(isPlaying = isPlaying, currentPositionMs = exoPlayer.safePositionMs())
+        currentOnIsPlayingChanged?.invoke(isPlaying)
     }
 
     // Dynamic Screen-On WakeLock
@@ -2065,23 +2114,27 @@ fun ClotubeVideoPlayer(
         }
     }
 
-    // Polling Timeline Loop
-    LaunchedEffect(mediaPlayer, isDragging, accumulatedSeekTargetMs) {
+    // Position polling loop (~250-500ms)
+    LaunchedEffect(exoPlayer, isDragging, accumulatedSeekTargetMs) {
         while (isActive) {
-            delay(250)
-            if (!isTransitioningToNewMedia && !isDragging && accumulatedSeekTargetMs < 0L && !isSeeking) {
-                val isPlayingNow = mediaPlayer.safeCall(false) { isPlaying }
-                if (!isBuffering || isPlayingNow) {
-                    val currentTime = mediaPlayer.safeCall(0L) { time.coerceAtLeast(0L) }
-                    if (currentTime > 0L) {
-                        currentPositionMs = currentTime
-                        lastValidPositionMs = maxOf(lastValidPositionMs, currentTime)
+            delay(300L)
+            if (!isTransitioningToNewMedia && !isDragging && accumulatedSeekTargetMs < 0L) {
+                val pos = exoPlayer.safePositionMs()
+                val buf = exoPlayer.safeBufferedMs()
+                val dur = exoPlayer.safeDurationMs()
+                bufferedPositionMs = buf
+                if (dur > 0L) {
+                    durationMs = dur
+                    lastValidDurationMs = maxOf(lastValidDurationMs, dur)
+                }
+                if (!isSeeking && (!isBuffering || exoPlayer.isPlaying)) {
+                    if (pos > 0L || exoPlayer.isPlaying) {
+                        currentPositionMs = pos
+                        if (pos > 0L) lastValidPositionMs = maxOf(lastValidPositionMs, pos)
                     }
-                    val len = mediaPlayer.safeCall(0L) { length }
-                    if (len > 0L) durationMs = len
-                    if (isPlayingNow && currentTime > 0L) {
-                        // Failsafe: if video is actively playing frames, dismiss loading spinner & placeholder immediately
+                    if (exoPlayer.isPlaying && pos > 0L) {
                         isFirstFrameRendered = true
+                        hasRenderedFirstFrame = true
                         isBuffering = false
                         stallWatchdogJob?.cancel()
                         stallWatchdogJob = null
@@ -2092,7 +2145,190 @@ fun ClotubeVideoPlayer(
         }
     }
 
-    // Centralized Inactivity Timer: Restarts countdown on every interaction
+    val safeCurrentPositionMs = if (isTransitioningToNewMedia) effectiveStartPositionMs else currentPositionMs
+    val safeDurationMs = if (isTransitioningToNewMedia) fallbackDurationMs else durationMs
+    val effectiveCurrentPositionMs = if (accumulatedSeekTargetMs >= 0L) accumulatedSeekTargetMs else safeCurrentPositionMs
+
+    val actualFraction = if (safeDurationMs > 0L) {
+        (effectiveCurrentPositionMs.toFloat() / safeDurationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    val displayFraction = if (isDragging) dragFraction else actualFraction
+    val displayedCurrentTimeMs = if (isDragging) {
+        (dragFraction * safeDurationMs).toLong()
+    } else {
+        effectiveCurrentPositionMs
+    }
+
+    val isScrubbing = isDragging
+    val activeFraction = displayFraction
+    val displayPositionMs = displayedCurrentTimeMs
+
+    var trackWidthPx by remember { mutableFloatStateOf(0f) }
+
+    // Volume & Brightness Gesture States
+    val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
+    var currentVolumeInt by remember { mutableIntStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)) }
+    var volumeAccumulator by remember { mutableFloatStateOf(currentVolumeInt.toFloat()) }
+
+    val initialBrightness = remember {
+        val wb = activity?.window?.attributes?.screenBrightness ?: -1f
+        if (wb >= 0f) wb else {
+            val sys = try {
+                Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+            } catch (_: Exception) { 128 }
+            (sys / 255f).coerceIn(0.1f, 1.0f)
+        }
+    }
+    var currentBrightness by remember { mutableFloatStateOf(initialBrightness) }
+    var brightnessAccumulator by remember { mutableFloatStateOf(initialBrightness) }
+
+    var showGestureOverlay by remember { mutableStateOf(false) }
+    var activeGestureMode by remember { mutableStateOf<PlayerGestureMode?>(null) }
+    var lastLockedGestureMode by remember { mutableStateOf(PlayerGestureMode.BRIGHTNESS) }
+    var gestureIndicatorFraction by remember { mutableFloatStateOf(0f) }
+    var dismissGestureJob by remember { mutableStateOf<Job?>(null) }
+
+    fun scheduleGestureDismiss() {
+        dismissGestureJob?.cancel()
+        dismissGestureJob = coroutineScope.launch {
+            delay(1200)
+            showGestureOverlay = false
+            delay(350)
+            activeGestureMode = null
+        }
+    }
+
+    // Dialogs & Overlays
+    var showSpeedDialog by remember { mutableStateOf(false) }
+    var showSubtitleDialog by remember { mutableStateOf(false) }
+    var showAudioTrackDialog by remember { mutableStateOf(false) }
+    var showStatsOverlay by remember { mutableStateOf(false) }
+
+    val trackPrefs by PlaybackTrackPreferences.getTrackPreferencesFlow(context)
+        .collectAsState(initial = TrackPreferenceState())
+    var currentSubScale by remember(trackPrefs.subtitleScalePercent) {
+        mutableIntStateOf(
+            trackPrefs.subtitleScalePercent.coerceIn(
+                PlaybackTrackPreferences.MIN_SUBTITLE_SCALE_PERCENT,
+                PlaybackTrackPreferences.MAX_SUBTITLE_SCALE_PERCENT
+            )
+        )
+    }
+    var osdBadgeText by remember { mutableStateOf<String?>(null) }
+    var osdDismissJob by remember { mutableStateOf<Job?>(null) }
+    var scaleSaveDebounceJob by remember { mutableStateOf<Job?>(null) }
+
+    fun triggerOsdBadge(text: String) {
+        osdBadgeText = text
+        osdDismissJob?.cancel()
+        osdDismissJob = coroutineScope.launch {
+            delay(1500)
+            osdBadgeText = null
+        }
+    }
+
+    fun applyLiveSubtitleScale(scalePercent: Int) {
+        val clamped = scalePercent.coerceIn(
+            PlaybackTrackPreferences.MIN_SUBTITLE_SCALE_PERCENT,
+            PlaybackTrackPreferences.MAX_SUBTITLE_SCALE_PERCENT
+        )
+        playerViewRef?.subtitleView?.apply {
+            setApplyEmbeddedFontSizes(clamped == PlaybackTrackPreferences.DEFAULT_SUBTITLE_SCALE_PERCENT)
+            setApplyEmbeddedStyles(clamped == PlaybackTrackPreferences.DEFAULT_SUBTITLE_SCALE_PERCENT)
+            setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * (clamped / 100f))
+        }
+    }
+
+    fun updateAndPersistSubtitleScale(newScale: Int, showOsd: Boolean) {
+        val clamped = newScale.coerceIn(
+            PlaybackTrackPreferences.MIN_SUBTITLE_SCALE_PERCENT,
+            PlaybackTrackPreferences.MAX_SUBTITLE_SCALE_PERCENT
+        )
+        currentSubScale = clamped
+        applyLiveSubtitleScale(clamped)
+        scaleSaveDebounceJob?.cancel()
+        scaleSaveDebounceJob = coroutineScope.launch(Dispatchers.IO) {
+            delay(350L)
+            PlaybackTrackPreferences.saveSubtitleScale(context, clamped)
+        }
+        if (showOsd) {
+            triggerOsdBadge("Subtitle Size: $clamped%")
+        }
+    }
+
+    fun applyExternalSubtitleToPlayer(localSub: LocalSubtitleFile?) {
+        coroutineScope.launch {
+            val uri = activeMediaUri ?: withContext(Dispatchers.IO) { currentResolveUriAndStartPos().first }
+            if (uri.toString().isBlank() || isPlayerDisposed) return@launch
+            activeMediaUri = uri
+            val item = activeMediaItem ?: buildMediaItemWithSubtitles(currentMediaId, uri, currentExternalSubtitles).also {
+                activeMediaItem = it
+            }
+            val primarySource = ClotubeMedia3Factory.createProgressiveMediaSource(
+                item = item,
+                dataSourceFactory = dataSourceFactory,
+                useFfmpegExtractor = !currentFallbackState.usedExtractorFallback
+            )
+            val mergedSource = wrapWithLoadedExternalSubtitle(primarySource, localSub)
+            val savedPos = exoPlayer.safePositionMs().takeIf { it > 0L } ?: lastValidPositionMs.coerceAtLeast(0L)
+            val wasPlaying = exoPlayer.playWhenReady || isPlaying
+
+            loadedExternalSubtitle = localSub
+            userManuallySelectedSubtitles = (localSub != null)
+            hasAppliedStickySubtitles = (localSub != null)
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            exoPlayer.setMediaSource(mergedSource, savedPos)
+            exoPlayer.setPlaybackSpeed(userSelectedPlaybackSpeed)
+            val shouldDisableText = localSub == null && !trackPrefs.subtitlesEnabled
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .clearOverridesOfType(MEDIA3_TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(MEDIA3_TRACK_TYPE_TEXT, shouldDisableText)
+                .build()
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = wasPlaying
+            trackRevision++
+            if (localSub != null) {
+                triggerOsdBadge("Loaded: ${localSub.displayName}")
+                if (localSub.extension == "sub") {
+                    Toast.makeText(
+                        context,
+                        "Note: Binary VobSub .sub requires an .idx file; text .sub loaded.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } else {
+                triggerOsdBadge("External subtitle removed")
+            }
+        }
+    }
+
+    val subtitlePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { pickedUri: Uri? ->
+        if (pickedUri == null) return@rememberLauncherForActivityResult
+        coroutineScope.launch {
+            val result = stageLocalSubtitleFile(context, pickedUri)
+            result.onSuccess { sub ->
+                applyExternalSubtitleToPlayer(sub)
+            }.onFailure { err ->
+                val msg = if (err is IllegalArgumentException) {
+                    "Unsupported subtitle format. Choose .srt, .ass, .vtt, .sub, or .ssa"
+                } else {
+                    err.message ?: "Failed to load local subtitle"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // Live subtitle scaling without reloading stream
+    LaunchedEffect(currentSubScale, playerViewRef) {
+        applyLiveSubtitleScale(currentSubScale)
+    }
+
     val isAnyModalOpen = showSpeedDialog || showSubtitleDialog || showAudioTrackDialog
 
     fun resetInactivityTimer() {
@@ -2105,7 +2341,6 @@ fun ClotubeVideoPlayer(
         }
     }
 
-    // Automatically trigger timer whenever controls become visible or play state toggles
     LaunchedEffect(areControlsVisible, isPlaying, isScrubbing, isAnyModalOpen) {
         if (areControlsVisible) {
             resetInactivityTimer()
@@ -2114,9 +2349,6 @@ fun ClotubeVideoPlayer(
         }
     }
 
-
-
-    // Dedicated orientation and insets controller bound strictly to explicit fullscreen state
     VideoPlayerOrientationController(
         isFullscreen = currentFullscreen,
         onFullscreenToggle = { newFs ->
@@ -2135,64 +2367,51 @@ fun ClotubeVideoPlayer(
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     }
 
-    val remainingMs = (durationMs - currentPositionMs).coerceAtLeast(0L)
-    val showFloatingNext = false
-
-    // Unified Seek Dispatcher with 350ms Debounce & 4.5s Stall Watchdog
+    // Unified Seek Dispatcher with 350ms Debounce
     fun queueDebouncedSeek(deltaMs: Long) {
-        mediaPlayer.let { player ->
-            val playerLen = player.safeCall(0L) { length }
-            val totalDuration = if (playerLen > 0L) {
-                playerLen
-            } else if (durationMs > 0L) {
-                durationMs
-            } else {
-                fallbackDurationMs
-            }
-            val playerTime = player.safeCall(-1L) { time }
-            val currentBase = if (accumulatedSeekTargetMs >= 0L) {
-                accumulatedSeekTargetMs
-            } else if (playerTime >= 0L) {
-                playerTime
-            } else {
-                currentPositionMs
-            }
-            val newTarget = (currentBase + deltaMs).coerceIn(0L, totalDuration.coerceAtLeast(0L))
+        val playerDur = exoPlayer.safeDurationMs()
+        val totalDuration = when {
+            playerDur > 0L -> playerDur
+            durationMs > 0L -> durationMs
+            else -> fallbackDurationMs
+        }.coerceAtLeast(0L)
+        val playerPos = exoPlayer.safePositionMs()
+        val currentBase = if (accumulatedSeekTargetMs >= 0L) accumulatedSeekTargetMs else playerPos
+        val newTarget = if (totalDuration > 0L) {
+            (currentBase + deltaMs).coerceIn(0L, totalDuration)
+        } else {
+            (currentBase + deltaMs).coerceAtLeast(0L)
+        }
 
-            accumulatedSeekTargetMs = newTarget
-            currentPositionMs = newTarget
-            lastValidPositionMs = newTarget
-            isSeeking = true
-            isBuffering = true
+        accumulatedSeekTargetMs = newTarget
+        currentPositionMs = newTarget
+        lastValidPositionMs = newTarget
+        lockSeekingWithSafetyTimeout()
+        isBuffering = true
 
-            // Cancel previous timer; start 350ms window
-            seekDebounceJob?.cancel()
-            seekDebounceJob = coroutineScope.launch {
-                delay(350) // Wait for user to finish rapid tapping
+        seekDebounceJob?.cancel()
+        seekDebounceJob = coroutineScope.launch {
+            delay(350)
+            val finalTarget = accumulatedSeekTargetMs
+            accumulatedSeekTargetMs = -1L
 
-                val finalTarget = accumulatedSeekTargetMs
-                accumulatedSeekTargetMs = -1L
-
-                if (finalTarget >= 0L) {
-                    player.safeCall(Unit) {
-                        time = finalTarget
-                    }
-                    currentPositionMs = finalTarget
-                    lastValidPositionMs = finalTarget
-                    if (!player.safeCall(false) { isPlaying } && userIntendedToPlay) {
-                        requestPlaybackAudioFocus()
-                        player.safeCall(Unit) { play() }
-                    }
+            if (finalTarget >= 0L) {
+                exoPlayer.seekTo(finalTarget)
+                currentPositionMs = finalTarget
+                lastValidPositionMs = finalTarget
+                lockSeekingWithSafetyTimeout()
+                if (!exoPlayer.isPlaying && userIntendedToPlay) {
+                    requestPlaybackAudioFocus()
+                    exoPlayer.play()
                 }
+            }
 
-                // Arm a 4.5s watchdog in case Google Drive socket stalls
-                seekWatchdogJob?.cancel()
-                seekWatchdogJob = coroutineScope.launch {
-                    delay(4500)
-                    if (isSeeking && !player.safeCall(false) { isPlaying }) {
-                        Log.w("ClotubePlayer", "Seek stalled, executing soft-recovery reload at $finalTarget ms")
-                        softReloadAtPosition(finalTarget)
-                    }
+            seekWatchdogJob?.cancel()
+            seekWatchdogJob = coroutineScope.launch {
+                delay(4500)
+                if (isSeeking && !exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_BUFFERING) {
+                    Log.w(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "Seek stalled; reloading at ${finalTarget}ms")
+                    softReloadAtPosition(finalTarget)
                 }
             }
         }
@@ -2209,102 +2428,69 @@ fun ClotubeVideoPlayer(
         stallWatchdogJob?.cancel()
         stallWatchdogJob = null
         stallRetryCount = 0
-        lastValidPositionMs = targetTimeMs
-        val nativeLen = mediaPlayer.safeCall(0L) { length }
-        val totalDur = if (durationMs > 0L) durationMs else nativeLen
 
-        // Reactive token refresh if scrubbing after 50+ minutes of playback
+        val totalDur = if (durationMs > 0L) durationMs else exoPlayer.safeDurationMs()
+        val safeTarget = if (totalDur > 0L) {
+            targetTimeMs.coerceIn(0L, totalDur)
+        } else {
+            targetTimeMs.coerceAtLeast(0L)
+        }
+        lastValidPositionMs = safeTarget
+        currentPositionMs = safeTarget
+
         val elapsedSinceTokenRefresh = System.currentTimeMillis() - lastTokenRefreshTimeMs
-        val isTokenLikelyExpired = elapsedSinceTokenRefresh > 50 * 60 * 1000L
-
-        if (isTokenLikelyExpired) {
-            Log.w("ClotubePlayer", "seekTo: More than 50 minutes elapsed since token refresh ($elapsedSinceTokenRefresh ms). Refreshing token and reloading at ${targetTimeMs}ms")
-            val safeTarget = if (totalDur > 0L && targetTimeMs >= totalDur - 5000L) 0L else targetTimeMs.coerceAtLeast(0L)
-            currentPositionMs = safeTarget
-            lastValidPositionMs = safeTarget
-            softReloadStream(forceTokenRefresh = true)
+        if (elapsedSinceTokenRefresh > 50 * 60 * 1000L) {
+            val clampedTarget = if (totalDur > 0L && safeTarget >= totalDur - 5000L) 0L else safeTarget
+            currentPositionMs = clampedTarget
+            lastValidPositionMs = clampedTarget
+            softReloadStream(forceTokenRefresh = true, overridePositionMs = clampedTarget)
             return
         }
 
-        val nativePlaying = mediaPlayer.safeCall(false) { isPlaying }
-        val nativeTime = mediaPlayer.safeCall(-1L) { time }
-        val isEofOrEnded = isPlaybackEnded ||
-                (!nativePlaying && nativeTime <= 0L && (hasStartedOnce || isFirstFrameRendered)) ||
-                (!nativePlaying && nativeTime == -1L) ||
-                (totalDur > 0L && currentPositionMs >= totalDur - 1500L)
-        if (isEofOrEnded) {
-            val safeTarget = if (totalDur > 0L && targetTimeMs >= totalDur - 5000L) 0L else targetTimeMs.coerceAtLeast(0L)
+        val isEnded = isPlaybackEnded || exoPlayer.playbackState == Player.STATE_ENDED
+        lockSeekingWithSafetyTimeout()
+        isBuffering = true
+        if (isEnded) {
             isPlaybackEnded = false
-            isBuffering = true
-            isSeeking = true
-            currentPositionMs = safeTarget
-            lastValidPositionMs = safeTarget
-
-            // Capture active tracks before EOF reload as fallback
-            if (userSelectedAudioTrackId == null && mediaPlayer.safeAudioTrack != -1) {
-                userSelectedAudioTrackId = mediaPlayer.safeAudioTrack
-            }
-            if (userSelectedSpuTrackId == null && mediaPlayer.safeSpuTrack != -1) {
-                userSelectedSpuTrackId = mediaPlayer.safeSpuTrack
-            }
-            pendingTrackRestore = true
-
-            if (onReloadMedia != null) {
-                onReloadMedia.invoke(safeTarget)
-            } else {
-                mediaPlayer.safeCall(Unit) { time = safeTarget }
-                requestPlaybackAudioFocus()
-                mediaPlayer.safeCall(Unit) { play() }
-            }
-        } else {
-            isBuffering = true
-            isSeeking = true
-            mediaPlayer.safeCall(Unit) { time = targetTimeMs }
-            currentPositionMs = targetTimeMs
-            if (!mediaPlayer.safeCall(false) { isPlaying } && userIntendedToPlay) {
-                requestPlaybackAudioFocus()
-                mediaPlayer.safeCall(Unit) { play() }
-            }
+            hasEnded = false
+        }
+        exoPlayer.seekTo(safeTarget)
+        if (!exoPlayer.isPlaying && userIntendedToPlay) {
+            requestPlaybackAudioFocus()
+            exoPlayer.play()
         }
     }
 
     fun handlePlayPauseToggle() {
-        val nativeLen = mediaPlayer.safeCall(0L) { length }
-        val totalDur = if (durationMs > 0L) durationMs else nativeLen
-        val nativeState = mediaPlayer.safeCall(0) { playerState }
-        val nativePlaying = mediaPlayer.safeCall(false) { isPlaying }
-        val nativeTime = mediaPlayer.safeCall(-1L) { time }
         val isEnded = isPlaybackEnded ||
-                nativeState == 6 ||
-                (!nativePlaying && nativeTime <= 0L && (hasStartedOnce || isFirstFrameRendered)) ||
-                (totalDur > 0L && currentPositionMs >= totalDur - 1500L)
+            exoPlayer.playbackState == Player.STATE_ENDED ||
+            (durationMs > 0L && currentPositionMs >= durationMs - 1500L && !exoPlayer.isPlaying)
         if (isEnded) {
             currentPositionMs = 0L
             lastValidPositionMs = 0L
             isPlaybackEnded = false
+            hasEnded = false
             isBuffering = true
             isPlaying = true
             userIntendedToPlay = true
-            if (onReloadMedia != null) {
-                onReloadMedia.invoke(0L)
-            } else {
-                mediaPlayer.safeCall(Unit) { time = 0L }
-                requestPlaybackAudioFocus()
-                mediaPlayer.safeCall(Unit) { play() }
-            }
-        } else if (nativePlaying) {
+            requestPlaybackAudioFocus()
+            exoPlayer.seekTo(0L)
+            exoPlayer.playWhenReady = true
+            exoPlayer.play()
+        } else if (exoPlayer.isPlaying) {
             userIntendedToPlay = false
             isPlaying = false
             stallWatchdogJob?.cancel()
             stallWatchdogJob = null
             isBuffering = false
-            mediaPlayer.safeCall(Unit) { pause() }
-            autoHideJob?.cancel() // Keep controls visible while paused
+            exoPlayer.pause()
+            autoHideJob?.cancel()
         } else {
             userIntendedToPlay = true
             isPlaying = true
             requestPlaybackAudioFocus()
-            mediaPlayer.safeCall(Unit) { play() }
+            exoPlayer.playWhenReady = true
+            exoPlayer.play()
         }
         resetInactivityTimer()
     }
@@ -2324,8 +2510,8 @@ fun ClotubeVideoPlayer(
             PipPlaybackController.bindPlayerCallbacks(
                 activity = activity,
                 onTogglePlayPause = { handlePlayPauseToggle() },
-                onSeekRewind = { queueDebouncedSeek(-10_000L) },
-                onSeekForward = { queueDebouncedSeek(10_000L) }
+                onSeekRewind = { queueDebouncedSeek(-currentSeekStepMs) },
+                onSeekForward = { queueDebouncedSeek(currentSeekStepMs) }
             )
         }
         onDispose {
@@ -2365,12 +2551,12 @@ fun ClotubeVideoPlayer(
                         }
                         Key.DirectionLeft, Key.MediaRewind -> {
                             resetInactivityTimer()
-                            queueDebouncedSeek(-10_000L)
+                            queueDebouncedSeek(-currentSeekStepMs)
                             true
                         }
                         Key.DirectionRight, Key.MediaFastForward -> {
                             resetInactivityTimer()
-                            queueDebouncedSeek(10_000L)
+                            queueDebouncedSeek(currentSeekStepMs)
                             true
                         }
                         Key.F -> {
@@ -2399,10 +2585,9 @@ fun ClotubeVideoPlayer(
                 }
             }
             .background(Color.Black)
-            .pointerInput(maxVolume) {
-                var isLeftSide = false
+            .pointerInput(maxVolume, currentFullscreen) {
                 var isDragAllowed = false
-                val scrubberDeadZonePx = with(density) { 56.dp.toPx() }
+                val scrubberDeadZonePx = with(density) { if (currentFullscreen) 52.dp.toPx() else 40.dp.toPx() }
 
                 detectDragGestures(
                     onDragStart = { offset ->
@@ -2458,108 +2643,99 @@ fun ClotubeVideoPlayer(
                             null -> Unit
                         }
                     },
-                    onDragEnd = {
-                        scheduleGestureDismiss()
-                    },
-                    onDragCancel = {
-                        scheduleGestureDismiss()
-                    }
+                    onDragEnd = { scheduleGestureDismiss() },
+                    onDragCancel = { scheduleGestureDismiss() }
                 )
             }
     ) {
-        // 1. LibVLC Native Viewport with TextureView for 100% Fill
+        // 1. Media3 PlayerView (TextureView)
         AndroidView(
             factory = { ctx ->
-                VLCVideoLayout(ctx).apply {
+                (LayoutInflater.from(ctx).inflate(R.layout.clotube_player_view, null, false) as PlayerView).apply {
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
-                    vlcVideoLayoutRef = this
-
-                    if (!isViewsAttached) {
-                        mediaPlayer.safeCall(Unit) { detachViews() }
-                        mediaPlayer.safeCall(Unit) {
-                            attachViews(this@apply, null, false, true)
-                            videoScale = MediaPlayer.ScaleType.SURFACE_BEST_FIT
-                            aspectRatio = "16:9"
-                            if (width > 0 && height > 0) {
-                                updateVideoSurfaces()
-                            }
-                            isViewsAttached = true
-                        }
+                    player = exoPlayer
+                    keepScreenOn = isPlaying
+                    resizeMode = currentResizeMode
+                    subtitleView?.apply {
+                        setApplyEmbeddedFontSizes(currentSubScale == PlaybackTrackPreferences.DEFAULT_SUBTITLE_SCALE_PERCENT)
+                        setApplyEmbeddedStyles(currentSubScale == PlaybackTrackPreferences.DEFAULT_SUBTITLE_SCALE_PERCENT)
+                        setFractionalTextSize(
+                            SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * (currentSubScale / 100f)
+                        )
                     }
-                    onSurfaceReady?.invoke()
-
-                    // Attach LibVLC strictly when the AndroidView has finished measuring non-zero dimensions
-                    val layoutListener = View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
-                        val newWidth = right - left
-                        val newHeight = bottom - top
-                        val oldWidth = oldRight - oldLeft
-                        val oldHeight = oldBottom - oldTop
-
-                        if (newWidth > 0 && newHeight > 0) {
-                            onSurfaceReady?.invoke()
-                            if (!isViewsAttached) {
-                                mediaPlayer.safeCall(Unit) { detachViews() }
-                                mediaPlayer.safeCall(Unit) {
-                                    attachViews(this@apply, null, false, true)
-                                    videoScale = MediaPlayer.ScaleType.SURFACE_BEST_FIT
-                                    aspectRatio = "16:9"
-                                    updateVideoSurfaces()
-                                    isViewsAttached = true
-                                    val currentPos = time
-                                    if (currentPos > 0L) {
-                                        time = currentPos
-                                    }
-                                }
-                            } else if (newWidth != oldWidth || newHeight != oldHeight) {
-                                mediaPlayer.safeCall(Unit) { updateVideoSurfaces() }
-                            }
-                        }
-                    }
-                    addOnLayoutChangeListener(layoutListener)
-
-                    post {
-                        if (width > 0 && height > 0) {
-                            if (!isViewsAttached) {
-                                mediaPlayer.safeCall(Unit) { detachViews() }
-                                mediaPlayer.safeCall(Unit) {
-                                    attachViews(this@apply, null, false, true)
-                                    videoScale = MediaPlayer.ScaleType.SURFACE_BEST_FIT
-                                    aspectRatio = "16:9"
-                                    updateVideoSurfaces()
-                                    isViewsAttached = true
-                                    val currentPos = time
-                                    if (currentPos > 0L) {
-                                        time = currentPos
-                                    }
-                                }
-                            } else {
-                                mediaPlayer.safeCall(Unit) { updateVideoSurfaces() }
-                            }
-                        }
-                        onSurfaceReady?.invoke()
-                    }
+                    playerViewRef = this
                 }
             },
-            update = {},
-            onReset = { layout ->
-                if (isViewsAttached) {
-                    mediaPlayer.safeCall(Unit) { detachViews() }
-                    isViewsAttached = false
+            update = { playerView ->
+                playerViewRef = playerView
+                if (playerView.player !== exoPlayer) {
+                    playerView.player = exoPlayer
                 }
-                vlcVideoLayoutRef = null
-            },
-            onRelease = { layout ->
-                if (isViewsAttached) {
-                    mediaPlayer.safeCall(Unit) { detachViews() }
-                    isViewsAttached = false
+                playerView.keepScreenOn = isPlaying
+                if (playerView.resizeMode != currentResizeMode) {
+                    playerView.resizeMode = currentResizeMode
                 }
-                vlcVideoLayoutRef = null
+                playerView.subtitleView?.apply {
+                    setApplyEmbeddedFontSizes(currentSubScale == PlaybackTrackPreferences.DEFAULT_SUBTITLE_SCALE_PERCENT)
+                    setApplyEmbeddedStyles(currentSubScale == PlaybackTrackPreferences.DEFAULT_SUBTITLE_SCALE_PERCENT)
+                    setFractionalTextSize(
+                        SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * (currentSubScale / 100f)
+                    )
+                }
             },
-            modifier = Modifier.fillMaxSize()
+            onReset = { playerView ->
+                playerView.player = null
+                if (playerViewRef === playerView) playerViewRef = null
+            },
+            onRelease = { playerView ->
+                playerView.player = null
+                if (playerViewRef === playerView) playerViewRef = null
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (currentScale != 1.0f || (appSettings.cinemaColorEnhancement && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)) {
+                        val cinemaRenderEffect = if (appSettings.cinemaColorEnhancement && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            remember {
+                                val satMatrix = ColorMatrix().apply { setSaturation(1.08f) }
+                                val contrastScale = 1.03f
+                                val contrastOffset = (-0.5f * (contrastScale - 1f)) * 255f
+                                val contrastMatrix = ColorMatrix(
+                                    floatArrayOf(
+                                        contrastScale, 0f, 0f, 0f, contrastOffset,
+                                        0f, contrastScale, 0f, 0f, contrastOffset,
+                                        0f, 0f, contrastScale * 0.99f, 0f, contrastOffset,
+                                        0f, 0f, 0f, 1f, 0f
+                                    )
+                                )
+                                satMatrix.postConcat(contrastMatrix)
+                                RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(satMatrix))
+                                    .asComposeRenderEffect()
+                            }
+                        } else {
+                            null
+                        }
+                        Modifier.graphicsLayer {
+                            scaleX = currentScale
+                            scaleY = currentScale
+                            renderEffect = cinemaRenderEffect
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
         )
+
+        if (appSettings.cinemaColorEnhancement && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x0AFFD8A8))
+            )
+        }
 
         // 2. Poster placeholder while waiting for the first video frame
         if (!isFirstFrameRendered && !(isPlaying && currentPositionMs > 0L) && !thumbnailUrl.isNullOrBlank()) {
@@ -2615,8 +2791,10 @@ fun ClotubeVideoPlayer(
         // 5. Stats for Nerds Overlay
         if (!isInPipMode && showStatsOverlay) {
             StatsForNerdsOverlay(
-                mediaPlayer = mediaPlayer,
+                exoPlayer = exoPlayer,
                 isBuffering = isBuffering,
+                usedExtractorFallback = fallbackState.usedExtractorFallback,
+                bufferedPositionMs = bufferedPositionMs,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(top = 54.dp, start = 16.dp)
@@ -2638,6 +2816,18 @@ fun ClotubeVideoPlayer(
             )
         }
 
+        val currentTracksSnapshot = exoPlayer.currentTracks
+        val textTracks = remember(trackRevision, currentTracksSnapshot) {
+            extractMedia3Tracks(currentTracksSnapshot, MEDIA3_TRACK_TYPE_TEXT)
+        }
+        val audioTracks = remember(trackRevision, currentTracksSnapshot) {
+            extractMedia3Tracks(currentTracksSnapshot, MEDIA3_TRACK_TYPE_AUDIO)
+        }
+        val hasSubtitlesEnabled = remember(textTracks, exoPlayer.trackSelectionParameters) {
+            !exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(MEDIA3_TRACK_TYPE_TEXT) &&
+                textTracks.any { it.isSelected }
+        }
+
         // 7. HUD Controls
         AnimatedVisibility(
             visible = !isInPipMode && (areControlsVisible || isScrubbing),
@@ -2657,12 +2847,6 @@ fun ClotubeVideoPlayer(
                         autoHideJob?.cancel()
                     }
             ) {
-                // Top Action Bar
-                // In portrait, clear the top status bar vertically.
-                // In landscape (where system bars are hidden in fullscreen), do NOT apply
-                // horizontal displayCutout or navigationBars insets so both left and right
-                // button groups stay symmetrically anchored to the screen edges in both
-                // clockwise (ROTATION_270) and anticlockwise (ROTATION_90) orientations.
                 val topBarInsetModifier = if (isLandscape) {
                     Modifier
                 } else {
@@ -2733,9 +2917,6 @@ fun ClotubeVideoPlayer(
                             Icon(Icons.Default.Audiotrack, contentDescription = "Audio", tint = Color.White, modifier = Modifier.size(22.dp))
                         }
 
-                        val hasSubtitlesEnabled = remember(currentSpuTrackId, userSelectedSpuTrackId) {
-                            (userSelectedSpuTrackId ?: currentSpuTrackId) != -1
-                        }
                         IconButton(onClick = {
                             resetInactivityTimer()
                             showSubtitleDialog = true
@@ -2787,7 +2968,6 @@ fun ClotubeVideoPlayer(
                 Row(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        // Prevent row clicks from triggering the root background toggle
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -2816,13 +2996,18 @@ fun ClotubeVideoPlayer(
                     IconButton(
                         onClick = {
                             resetInactivityTimer()
-                            queueDebouncedSeek(-10_000L)
+                            queueDebouncedSeek(-seekStepMs)
                         },
                         modifier = Modifier.size(44.dp)
                     ) {
+                        val rewindIcon = when (appSettings.seekStepSeconds) {
+                            5 -> Icons.Default.Replay5
+                            30 -> Icons.Default.Replay30
+                            else -> Icons.Default.Replay10
+                        }
                         Icon(
-                            imageVector = Icons.Default.Replay10,
-                            contentDescription = "Rewind 10s",
+                            imageVector = rewindIcon,
+                            contentDescription = "Rewind ${appSettings.seekStepSeconds}s",
                             tint = Color.White,
                             modifier = Modifier.size(34.dp)
                         )
@@ -2833,8 +3018,7 @@ fun ClotubeVideoPlayer(
                         modifier = Modifier.size(64.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (isBuffering && !isFirstFrameRendered) {
-                            // PURE WHITE LOADING SPINNER
+                        if (isBuffering || isSeeking) {
                             CircularProgressIndicator(
                                 color = Color.White,
                                 strokeWidth = 3.dp,
@@ -2858,13 +3042,18 @@ fun ClotubeVideoPlayer(
                     IconButton(
                         onClick = {
                             resetInactivityTimer()
-                            queueDebouncedSeek(10_000L)
+                            queueDebouncedSeek(seekStepMs)
                         },
                         modifier = Modifier.size(44.dp)
                     ) {
+                        val forwardIcon = when (appSettings.seekStepSeconds) {
+                            5 -> Icons.Default.Forward5
+                            30 -> Icons.Default.Forward30
+                            else -> Icons.Default.Forward10
+                        }
                         Icon(
-                            imageVector = Icons.Default.Forward10,
-                            contentDescription = "Forward 10s",
+                            imageVector = forwardIcon,
+                            contentDescription = "Forward ${appSettings.seekStepSeconds}s",
                             tint = Color.White,
                             modifier = Modifier.size(34.dp)
                         )
@@ -2891,204 +3080,189 @@ fun ClotubeVideoPlayer(
                     }
                 }
 
-                // Bottom Timeline Scrubber Container
-                Column(
+                // Bottom Timeline Scrubber Container (Inline [Current] [Scrubber] [Total / -Remaining])
+                val scrubberContainerPaddingModifier = if (currentFullscreen) {
+                    Modifier
+                        .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                } else {
+                    Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                }
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                        .then(
-                            if (currentFullscreen) {
-                                Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
-                            } else {
-                                Modifier
-                            }
-                        )
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .then(scrubberContainerPaddingModifier)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
                         ) {
                             resetInactivityTimer()
-                        }
+                        },
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val previewWidthDp = 130.dp
-                    val previewHeightDp = 74.dp
-                    val previewWidthPx = with(density) { previewWidthDp.toPx() }
-                    val previewHeightPx = with(density) { previewHeightDp.toPx() }
-
-                    // Floating 16:9 Thumbnail Preview
-                    if (isScrubbing && trackWidthPx > 0f) {
-                        val thumbCenterXPx = activeFraction * trackWidthPx
-                        val previewLeftXPx = (thumbCenterXPx - (previewWidthPx / 2f)).coerceIn(
-                            0f,
-                            (trackWidthPx - previewWidthPx).coerceAtLeast(0f)
-                        )
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(0.dp)
-                        ) {
-                            Card(
-                                modifier = Modifier
-                                    .size(previewWidthDp, previewHeightDp)
-                                    .offset {
-                                        IntOffset(
-                                            x = previewLeftXPx.roundToInt(),
-                                            y = -(previewHeightPx + with(density) { 14.dp.toPx() }).roundToInt()
-                                        )
-                                    },
-                                shape = RoundedCornerShape(10.dp),
-                                colors = CardDefaults.cardColors(containerColor = Color(0xFF131620)),
-                                border = BorderStroke(1.5.dp, Color(0xFF00E5FF)),
-                                elevation = CardDefaults.cardElevation(8.dp)
-                            ) {
-                                Box(modifier = Modifier.fillMaxSize()) {
-                                    if (!thumbnailUrl.isNullOrBlank()) {
-                                        AsyncImage(
-                                            model = thumbnailUrl,
-                                            contentDescription = "Seek Preview",
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop
-                                        )
-                                    } else {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .background(Color(0xFF0B0E17)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.PlayArrow,
-                                                contentDescription = null,
-                                                tint = Color(0x66FFFFFF),
-                                                modifier = Modifier.size(24.dp)
-                                            )
-                                        }
-                                    }
-
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(24.dp)
-                                            .align(Alignment.BottomCenter)
-                                            .background(Color.Black.copy(alpha = 0.70f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = if (safeDurationMs > 0L) "${formatTimecode(displayPositionMs)} / ${formatTimecode(safeDurationMs)}" else formatTimecode(displayPositionMs),
-                                            color = Color.White,
-                                            fontSize = 10.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Scrubber Interactive Track
-                    val thumbDiameterDp = if (isScrubbing) 15.dp else 12.dp
-                    val thumbDiameterPx = with(density) { thumbDiameterDp.toPx() }
+                    Text(
+                        text = formatTimecode(displayPositionMs),
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = FontFamily.Monospace,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        softWrap = false
+                    )
 
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(36.dp)
-                            .onSizeChanged { trackWidthPx = it.width.toFloat() }
-                            .pointerInput(Unit) {
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    val currentWidth = size.width.toFloat()
-                                    if (currentWidth > 0f) {
-                                        resetInactivityTimer()
-                                        isDragging = true
-                                        dragFraction = (down.position.x / currentWidth).coerceIn(0f, 1f)
-                                    }
-
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val pointerChange = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!pointerChange.pressed) {
-                                            pointerChange.consume()
-                                            break
-                                        }
-                                        pointerChange.consume()
-                                        resetInactivityTimer()
-                                        val width = size.width.toFloat()
-                                        if (width > 0f) {
-                                            dragFraction = (pointerChange.position.x / width).coerceIn(0f, 1f)
-                                        }
-                                    }
-
-                                    if (safeDurationMs > 0L) {
-                                        val targetMs = calculateSafeSeekTargetMs(dragFraction, safeDurationMs)
-                                        seekTo(targetMs)
-                                    }
-                                    isDragging = false
-                                    resetInactivityTimer()
-                                }
-                            },
+                            .weight(1f)
+                            .padding(horizontal = 8.dp),
                         contentAlignment = Alignment.CenterStart
                     ) {
-                        // 1. Inactive Track
+                        if (isScrubbing && trackWidthPx > 0f) {
+                            val thumbCenterXPx = activeFraction * trackWidthPx
+                            val gapPx = with(density) { 10.dp.roundToPx() }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xE610141E),
+                                border = BorderStroke(1.dp, Color(0x8000E5FF)),
+                                shadowElevation = 6.dp,
+                                modifier = Modifier
+                                    .zIndex(20f)
+                                    .layout { measurable, _ ->
+                                        val placeable = measurable.measure(Constraints())
+                                        val x = (thumbCenterXPx - (placeable.width / 2f))
+                                            .coerceIn(0f, (trackWidthPx - placeable.width).coerceAtLeast(0f))
+                                            .roundToInt()
+                                        val y = -(placeable.height + gapPx)
+                                        layout(0, 0) {
+                                            placeable.placeRelative(x, y)
+                                        }
+                                    }
+                            ) {
+                                Text(
+                                    text = formatTimecode(displayPositionMs),
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+
+                        val thumbDiameterDp = if (isScrubbing) 15.dp else 12.dp
+                        val thumbDiameterPx = with(density) { thumbDiameterDp.toPx() }
+
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(Color(0x33FFFFFF))
-                        )
+                                .height(if (currentFullscreen) 36.dp else 32.dp)
+                                .onSizeChanged { trackWidthPx = it.width.toFloat() }
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val currentWidth = size.width.toFloat()
+                                        if (currentWidth > 0f) {
+                                            resetInactivityTimer()
+                                            isDragging = true
+                                            lockSeekingWithSafetyTimeout()
+                                            dragFraction = (down.position.x / currentWidth).coerceIn(0f, 1f)
+                                        }
 
-                        // 2. Active Played Track
-                        val activeWidthPx = (activeFraction * trackWidthPx).coerceIn(0f, trackWidthPx)
-                        Box(
-                            modifier = Modifier
-                                .width(with(density) { activeWidthPx.toDp() })
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(Color(0xFF00E5FF))
-                        )
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val pointerChange = event.changes.firstOrNull { it.id == down.id } ?: break
+                                            if (!pointerChange.pressed) {
+                                                pointerChange.consume()
+                                                break
+                                            }
+                                            pointerChange.consume()
+                                            resetInactivityTimer()
+                                            val width = size.width.toFloat()
+                                            if (width > 0f) {
+                                                dragFraction = (pointerChange.position.x / width).coerceIn(0f, 1f)
+                                            }
+                                        }
 
-                        // 3. Thumb Handle
-                        val clampedThumbXPx = (activeWidthPx - (thumbDiameterPx / 2f)).coerceIn(
-                            0f,
-                            (trackWidthPx - thumbDiameterPx).coerceAtLeast(0f)
-                        )
+                                        if (safeDurationMs > 0L) {
+                                            val targetMs = calculateSafeSeekTargetMs(dragFraction, safeDurationMs)
+                                            seekTo(targetMs)
+                                        } else {
+                                            unlockSeeking()
+                                        }
+                                        isDragging = false
+                                        resetInactivityTimer()
+                                    }
+                                },
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(Color(0x33FFFFFF))
+                            )
 
-                        Box(
-                            modifier = Modifier
-                                .offset { IntOffset(clampedThumbXPx.roundToInt(), 0) }
-                                .size(thumbDiameterDp)
-                                .shadow(4.dp, CircleShape)
-                                .clip(CircleShape)
-                                .background(Color(0xFF00E5FF))
-                        )
+                            val activeWidthPx = (activeFraction * trackWidthPx).coerceIn(0f, trackWidthPx)
+                            Box(
+                                modifier = Modifier
+                                    .width(with(density) { activeWidthPx.toDp() })
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(Color(0xFF00E5FF))
+                            )
+
+                            val clampedThumbXPx = (activeWidthPx - (thumbDiameterPx / 2f)).coerceIn(
+                                0f,
+                                (trackWidthPx - thumbDiameterPx).coerceAtLeast(0f)
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .offset { IntOffset(clampedThumbXPx.roundToInt(), 0) }
+                                    .size(thumbDiameterDp)
+                                    .shadow(4.dp, CircleShape)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF00E5FF))
+                            )
+                        }
                     }
 
-                    // Timecode Row
-                    Row(
+                    val rightTimeText = if (showRemainingTime && safeDurationMs > 0L) {
+                        val remainingMs = (safeDurationMs - displayPositionMs).coerceAtLeast(0L)
+                        "-${formatTimecode(remainingMs)}"
+                    } else if (safeDurationMs > 0L) {
+                        formatTimecode(safeDurationMs)
+                    } else {
+                        "--:--"
+                    }
+                    val rightMinWidth = if (safeDurationMs >= 3_600_000L) 60.dp else 44.dp
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .widthIn(min = rightMinWidth)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                showRemainingTime = !showRemainingTime
+                                resetInactivityTimer()
+                            }
+                            .padding(horizontal = 2.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.CenterEnd
                     ) {
                         Text(
-                            text = formatTimecode(displayPositionMs),
-                            color = Color.White,
+                            text = rightTimeText,
+                            color = if (showRemainingTime) Color(0xFFFFFFFF) else Color(0xFFCBD5E1),
                             fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
                             fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = formatTimecode(safeDurationMs),
-                            color = Color(0xFF94A3B8),
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Medium
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -3096,15 +3270,97 @@ fun ClotubeVideoPlayer(
         }
 
         // 6. Floating Next Episode Auto-Play Card (Absolute Highest Z-Index)
+        val curPosForOverlay = if (isScrubbing) displayPositionMs else safeCurrentPositionMs
+        val remainingMsForOverlay = (safeDurationMs - curPosForOverlay).coerceAtLeast(0L)
+        val countdownWindowMs = appSettings.nextEpisodeCountdownSeconds.coerceIn(5, 60) * 1000L
+
         if (!isInPipMode && nextEpisode != null && !isTransitioningToNewMedia && !isPlaybackEnded && !isBuffering && safeDurationMs > 0L) {
-            NextEpisodeCountdownCard(
-                currentPositionMs = if (isScrubbing) displayPositionMs else safeCurrentPositionMs,
-                durationMs = safeDurationMs,
-                isPlaying = isPlaying,
-                nextEpisode = nextEpisode,
-                onPlayNext = { ep ->
-                    onPlayNextEpisode?.invoke(ep) ?: onNextEpisode?.invoke()
-                },
+            if (appSettings.autoPlayNextEpisode) {
+                if (remainingMsForOverlay in 1L..countdownWindowMs) {
+                    NextEpisodeCountdownCard(
+                        currentPositionMs = curPosForOverlay,
+                        durationMs = safeDurationMs,
+                        isPlaying = isPlaying,
+                        nextEpisode = nextEpisode,
+                        onPlayNext = { ep ->
+                            onPlayNextEpisode?.invoke(ep) ?: onNextEpisode?.invoke()
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .zIndex(100f)
+                            .then(
+                                if (currentFullscreen) {
+                                    Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .padding(end = 16.dp, bottom = if (currentFullscreen) 80.dp else 16.dp),
+                        isScrubbing = isScrubbing
+                    )
+                }
+            } else if (remainingMsForOverlay in 1L..countdownWindowMs && !isScrubbing) {
+                Surface(
+                    onClick = { onPlayNextEpisode?.invoke(nextEpisode) ?: onNextEpisode?.invoke() },
+                    color = SurfaceElevated.copy(alpha = 0.94f),
+                    contentColor = TextPrimary,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, SurfaceBorder),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .zIndex(100f)
+                        .then(
+                            if (currentFullscreen) {
+                                Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .padding(end = 16.dp, bottom = if (currentFullscreen) 80.dp else 16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = "Next Episode",
+                            tint = AccentBlue,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Next: S%02dE%02d".format(nextEpisode.seasonNumber, nextEpisode.episodeNumber),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                    }
+                }
+            }
+        }
+
+        // 6b. Floating Sequence Up Next Overlay Card
+        val showSequenceUpNext = !isInPipMode &&
+            nextEpisode == null &&
+            nextSequenceMatch != null &&
+            !sequenceUpNextDismissedForMediaId &&
+            !isTransitioningToNewMedia &&
+            !isBuffering &&
+            safeDurationMs > 0L &&
+            (
+                (curPosForOverlay.toFloat() / safeDurationMs.toFloat() >= 0.90f) ||
+                    (safeDurationMs - curPosForOverlay <= 60_000L) ||
+                    isPlaybackEnded
+                )
+        if (showSequenceUpNext && nextSequenceMatch != null) {
+            SequenceUpNextOverlayCard(
+                match = nextSequenceMatch,
+                autoPlayEnabled = appSettings.autoPlayNextEpisode,
+                countdownSeconds = appSettings.nextEpisodeCountdownSeconds.coerceIn(5, 60),
+                isPausedOrScrubbing = isScrubbing || (!isPlaying && !isPlaybackEnded),
+                onPlayNext = { step -> onPlaySequenceNext?.invoke(step) },
+                onDismiss = { sequenceUpNextDismissedForMediaId = true },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .zIndex(100f)
@@ -3115,8 +3371,7 @@ fun ClotubeVideoPlayer(
                             Modifier
                         }
                     )
-                    .padding(end = 16.dp, bottom = if (currentFullscreen) 80.dp else 16.dp),
-                isScrubbing = isScrubbing
+                    .padding(end = 16.dp, bottom = if (currentFullscreen) 80.dp else 76.dp)
             )
         }
 
@@ -3164,7 +3419,7 @@ fun ClotubeVideoPlayer(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    mediaPlayer.safeCall(Unit) { rate = speed }
+                                    exoPlayer.setPlaybackSpeed(speed)
                                     currentSpeed = speed
                                     userSelectedPlaybackSpeed = speed
                                     showSpeedDialog = false
@@ -3192,46 +3447,156 @@ fun ClotubeVideoPlayer(
 
     // Modal: Subtitles / Captions
     if (showSubtitleDialog) {
-        val spuTracks = remember(mediaPlayer, userSelectedSpuTrackId, currentSpuTrackId) {
-            val tracks = mediaPlayer.safeSpuTracks ?: emptyArray()
-            val currentId = userSelectedSpuTrackId ?: currentSpuTrackId
-            tracks.filter {
-                it.id != -1 && !it.name.equals("Off", ignoreCase = true) && !it.name.equals("Disable", ignoreCase = true)
-            }.map { TrackInfoItem(it.id, it.name, it.id == currentId) }
+        val spuTracks = remember(trackRevision, exoPlayer.currentTracks) {
+            extractMedia3Tracks(exoPlayer.currentTracks, MEDIA3_TRACK_TYPE_TEXT)
         }
-        val isAnySubtitleSelected = (userSelectedSpuTrackId ?: currentSpuTrackId) != -1
+        val isAnySubtitleSelected = !exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(MEDIA3_TRACK_TYPE_TEXT) &&
+            spuTracks.any { it.isSelected }
 
         AlertDialog(
             onDismissRequest = { showSubtitleDialog = false },
-            containerColor = Color(0xFF161A26),
-            title = { Text("Captions / Subtitles", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 420.dp),
+            containerColor = Color(0xFF10131B),
+            title = {
+                val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+                SideEffect {
+                    dialogWindow?.setWindowAnimations(0)
+                    dialogWindow?.setDimAmount(0.65f)
+                }
+                Text("Captions / Subtitles", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            },
             text = {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    // Add Local Subtitle SAF Action Row
+                    Surface(
+                        onClick = {
+                            subtitlePickerLauncher.launch(
+                                arrayOf("text/*", "application/x-subrip", "application/octet-stream", "*/*")
+                            )
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF181C26),
+                        border = BorderStroke(0.5.dp, Color(0x14FFFFFF)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.UploadFile,
+                                contentDescription = "Add Local Subtitle",
+                                tint = Color(0xFF3877EE),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Add Local Subtitle (.srt / .ass / .vtt / .sub / .ssa)",
+                                color = Color(0xFFE2E8F0),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    loadedExternalSubtitle?.let { extSub ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF181C26),
+                            border = BorderStroke(1.dp, Color(0x663877EE)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Subtitles,
+                                    contentDescription = null,
+                                    tint = Color(0xFF3877EE),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = Color(0x263877EE)
+                                ) {
+                                    Text(
+                                        text = "LOCAL",
+                                        color = Color(0xFF3877EE),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Text(
+                                    text = extSub.displayName,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { applyExternalSubtitleToPlayer(null) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Remove Local Subtitle",
+                                        tint = Color(0xFF94A3B8),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                mediaPlayer.safeSetSpuTrack(-1)
-                                userSelectedSpuTrackId = -1
-                                currentSpuTrackId = -1
+                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                    .buildUpon()
+                                    .clearOverridesOfType(MEDIA3_TRACK_TYPE_TEXT)
+                                    .setTrackTypeDisabled(MEDIA3_TRACK_TYPE_TEXT, true)
+                                    .build()
                                 userManuallySelectedSubtitles = true
+                                hasAppliedStickySubtitles = true
+                                trackRevision++
                                 coroutineScope.launch(NonCancellable + Dispatchers.IO) {
                                     PlaybackTrackPreferences.saveSubtitleSelection(context, -1, "Off", -1)
                                 }
                                 showSubtitleDialog = false
                             }
-                            .padding(vertical = 10.dp),
+                            .padding(vertical = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = "Disable",
-                            color = if (!isAnySubtitleSelected) Color(0xFF00E5FF) else Color.White,
+                            color = if (!isAnySubtitleSelected) Color(0xFF3877EE) else Color.White,
                             fontSize = 14.sp,
                             fontWeight = if (!isAnySubtitleSelected) FontWeight.Bold else FontWeight.Normal
                         )
                         if (!isAnySubtitleSelected) {
-                            Text("✓", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
+                            Text("✓", color = Color(0xFF3877EE), fontWeight = FontWeight.Bold)
                         }
                     }
 
@@ -3240,93 +3605,160 @@ fun ClotubeVideoPlayer(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    mediaPlayer.safeSetSpuTrack(track.id)
-                                    userSelectedSpuTrackId = track.id
-                                    currentSpuTrackId = track.id
+                                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                        .buildUpon()
+                                        .setTrackTypeDisabled(MEDIA3_TRACK_TYPE_TEXT, false)
+                                        .setOverrideForType(TrackSelectionOverride(track.mediaTrackGroup, track.trackIndex))
+                                        .build()
                                     userManuallySelectedSubtitles = true
-                                    val activeIndex = spuTracks.indexOfFirst { it.id == track.id }
+                                    hasAppliedStickySubtitles = true
+                                    trackRevision++
                                     coroutineScope.launch(NonCancellable + Dispatchers.IO) {
-                                        PlaybackTrackPreferences.saveSubtitleSelection(context, track.id, track.name, activeIndex)
+                                        PlaybackTrackPreferences.saveSubtitleSelection(
+                                            context,
+                                            track.flatIndex,
+                                            track.name,
+                                            track.flatIndex
+                                        )
                                     }
                                     showSubtitleDialog = false
                                 }
-                                .padding(vertical = 10.dp),
+                                .padding(vertical = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = track.name,
-                                color = if (track.isSelected) Color(0xFF00E5FF) else Color.White,
-                                fontSize = 14.sp
+                                color = if (track.isSelected && isAnySubtitleSelected) Color(0xFF3877EE) else Color.White,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
-                            if (track.isSelected) {
-                                Text("✓", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
+                            if (track.isSelected && isAnySubtitleSelected) {
+                                Text("✓", color = Color(0xFF3877EE), fontWeight = FontWeight.Bold)
                             }
                         }
                     }
 
-                    HorizontalDivider(color = Color(0xFF262A36), thickness = 0.8.dp, modifier = Modifier.padding(vertical = 8.dp))
+                    HorizontalDivider(color = Color(0x14FFFFFF), thickness = 0.8.dp, modifier = Modifier.padding(vertical = 6.dp))
 
-                    // Font Size Stepper Row
+                    // Caption Size Control Block (25% - 300%)
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Subtitle Size",
+                            text = "Caption Size",
                             color = Color.White,
                             fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.SemiBold
                         )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0x263877EE)
+                        ) {
+                            Text(
+                                text = "${currentSubScale}%",
+                                color = Color(0xFF3877EE),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
 
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = {
-                                    val newScale = (currentSubScale - 10).coerceAtLeast(60)
-                                    currentSubScale = newScale
-                                    coroutineScope.launch(NonCancellable + Dispatchers.IO) {
-                                        PlaybackTrackPreferences.saveSubtitleScale(context, newScale)
-                                    }
-                                    triggerOsdBadge("Subtitle Size: $newScale%")
-                                },
-                                enabled = currentSubScale > 60,
-                                modifier = Modifier.size(32.dp)
+                    // Quick Preset Pills (50%, 100%, 150%)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(50, 100, 150).forEach { preset ->
+                            val isActive = currentSubScale == preset
+                            Surface(
+                                onClick = { updateAndPersistSubtitleScale(preset, showOsd = true) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isActive) Color(0xFF3877EE) else Color(0xFF181C26),
+                                border = if (isActive) null else BorderStroke(0.5.dp, Color(0x14FFFFFF)),
+                                modifier = Modifier.weight(1f)
                             ) {
                                 Text(
+                                    text = "${preset}%",
+                                    color = if (isActive) Color.White else Color(0xFF94A3B8),
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                    modifier = Modifier.padding(vertical = 7.dp),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+
+                    // Fine-tune Slider + Stepper (+/- 5%, 25%..300%)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            onClick = { updateAndPersistSubtitleScale(currentSubScale - 5, showOsd = true) },
+                            enabled = currentSubScale > PlaybackTrackPreferences.MIN_SUBTITLE_SCALE_PERCENT,
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF181C26),
+                            border = BorderStroke(0.5.dp, Color(0x14FFFFFF)),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
                                     text = "-",
-                                    color = if (currentSubScale > 60) Color.White else Color(0xFF64748B),
-                                    fontSize = 18.sp,
+                                    color = if (currentSubScale > PlaybackTrackPreferences.MIN_SUBTITLE_SCALE_PERCENT) {
+                                        Color.White
+                                    } else {
+                                        Color(0xFF64748B)
+                                    },
+                                    fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                        }
 
-                            Text(
-                                text = "$currentSubScale%",
-                                color = Color(0xFF00E5FF),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 6.dp)
-                            )
+                        Slider(
+                            value = currentSubScale.toFloat(),
+                            onValueChange = { raw ->
+                                updateAndPersistSubtitleScale(raw.roundToInt(), showOsd = false)
+                            },
+                            onValueChangeFinished = {
+                                triggerOsdBadge("Subtitle Size: $currentSubScale%")
+                            },
+                            valueRange = PlaybackTrackPreferences.MIN_SUBTITLE_SCALE_PERCENT.toFloat()..
+                                PlaybackTrackPreferences.MAX_SUBTITLE_SCALE_PERCENT.toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color(0xFF3877EE),
+                                activeTrackColor = Color(0xFF3877EE),
+                                inactiveTrackColor = Color(0xFF181C26)
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
 
-                            IconButton(
-                                onClick = {
-                                    val newScale = (currentSubScale + 10).coerceAtMost(200)
-                                    currentSubScale = newScale
-                                    coroutineScope.launch(NonCancellable + Dispatchers.IO) {
-                                        PlaybackTrackPreferences.saveSubtitleScale(context, newScale)
-                                    }
-                                    triggerOsdBadge("Subtitle Size: $newScale%")
-                                },
-                                enabled = currentSubScale < 200,
-                                modifier = Modifier.size(32.dp)
-                            ) {
+                        Surface(
+                            onClick = { updateAndPersistSubtitleScale(currentSubScale + 5, showOsd = true) },
+                            enabled = currentSubScale < PlaybackTrackPreferences.MAX_SUBTITLE_SCALE_PERCENT,
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF181C26),
+                            border = BorderStroke(0.5.dp, Color(0x14FFFFFF)),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
                                 Text(
                                     text = "+",
-                                    color = if (currentSubScale < 200) Color.White else Color(0xFF64748B),
-                                    fontSize = 18.sp,
+                                    color = if (currentSubScale < PlaybackTrackPreferences.MAX_SUBTITLE_SCALE_PERCENT) {
+                                        Color.White
+                                    } else {
+                                        Color(0xFF64748B)
+                                    },
+                                    fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
@@ -3335,16 +3767,14 @@ fun ClotubeVideoPlayer(
                 }
             },
             confirmButton = { TextButton(onClick = { showSubtitleDialog = false }) { Text("Close", color = Color(0xFF94A3B8)) } },
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(20.dp)
         )
     }
 
     // Modal: Audio Tracks
     if (showAudioTrackDialog) {
-        val audioTracks = remember(mediaPlayer, userSelectedAudioTrackId, currentAudioTrackId) {
-            val tracks = mediaPlayer.safeAudioTracks ?: emptyArray()
-            val currentId = userSelectedAudioTrackId ?: currentAudioTrackId
-            tracks.map { TrackInfoItem(it.id, it.name, it.id == currentId) }
+        val audioTrackList = remember(trackRevision, exoPlayer.currentTracks) {
+            extractMedia3Tracks(exoPlayer.currentTracks, MEDIA3_TRACK_TYPE_AUDIO)
         }
 
         AlertDialog(
@@ -3353,20 +3783,23 @@ fun ClotubeVideoPlayer(
             title = { Text("Audio Track", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column {
-                    if (audioTracks.isEmpty()) {
+                    if (audioTrackList.isEmpty()) {
                         Text("No alternate audio tracks available.", color = Color(0xFF94A3B8), fontSize = 13.sp)
                     } else {
-                        audioTracks.forEach { track ->
+                        audioTrackList.forEach { track ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        mediaPlayer.safeSetAudioTrack(track.id)
-                                        userSelectedAudioTrackId = track.id
-                                        currentAudioTrackId = track.id
+                                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                            .buildUpon()
+                                            .setOverrideForType(TrackSelectionOverride(track.mediaTrackGroup, track.trackIndex))
+                                            .build()
                                         userManuallySelectedAudio = true
+                                        hasAppliedStickyAudio = true
+                                        trackRevision++
                                         coroutineScope.launch(NonCancellable + Dispatchers.IO) {
-                                            PlaybackTrackPreferences.saveAudioSelection(context, track.id, track.name)
+                                            PlaybackTrackPreferences.saveAudioSelection(context, track.flatIndex, track.name)
                                         }
                                         showAudioTrackDialog = false
                                     }
@@ -3392,33 +3825,43 @@ fun ClotubeVideoPlayer(
     }
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 private fun StatsForNerdsOverlay(
-    mediaPlayer: MediaPlayer,
+    exoPlayer: ExoPlayer,
     isBuffering: Boolean,
+    usedExtractorFallback: Boolean,
+    bufferedPositionMs: Long,
     modifier: Modifier = Modifier
 ) {
     Card(
-        modifier = modifier.widthIn(max = 280.dp),
+        modifier = modifier.widthIn(max = 300.dp),
         colors = CardDefaults.cardColors(containerColor = Color.Black.copy(alpha = 0.8f)),
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, Color(0xFF2A3142))
     ) {
         Column(modifier = Modifier.padding(10.dp)) {
-            Text("VIDEO STATS (LibVLC)", color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text("VIDEO STATS (Media3)", color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
             Spacer(modifier = Modifier.height(4.dp))
-            val currentRate = mediaPlayer.safeCall(1.0f) { rate }
-            val currentTime = mediaPlayer.safeCall(0L) { time }
-            val currentLength = mediaPlayer.safeCall(0L) { length }
-            val currentAudio = mediaPlayer.safeAudioTrack
-            val currentSpu = mediaPlayer.safeSpuTrack
-            val isPlayingNow = mediaPlayer.safeCall(false) { isPlaying }
-            StatText("Engine", "LibVLC (Native FFmpeg)")
+            val currentRate = exoPlayer.playbackParameters.speed
+            val currentTime = exoPlayer.safePositionMs()
+            val currentLength = exoPlayer.safeDurationMs()
+            val vFmt = exoPlayer.videoFormat
+            val aFmt = exoPlayer.audioFormat
+            val counters = exoPlayer.videoDecoderCounters
+            val fpsText = vFmt?.frameRate?.takeIf { it > 0f }?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+            val videoInfo = if (vFmt != null) "${vFmt.width}x${vFmt.height} @ ${fpsText}fps" else "--"
+            val audioInfo = if (aFmt != null) "${aFmt.sampleMimeType ?: "--"} ${aFmt.channelCount}ch" else "--"
+            val dropped = counters?.droppedBufferCount ?: 0
+            val rendered = counters?.renderedOutputBufferCount ?: 0
+
+            StatText("Engine", if (usedExtractorFallback) "Media3 Default" else "Media3 + NextLib FFmpeg")
+            StatText("Video", videoInfo)
+            StatText("Audio", audioInfo)
+            StatText("Frames", "rendered=$rendered dropped=$dropped")
             StatText("Speed", "${currentRate}x")
-            StatText("Timecode", "${currentTime / 1000}s / ${currentLength / 1000}s")
-            StatText("Audio Track", "$currentAudio")
-            StatText("Subtitle Track", "$currentSpu")
-            StatText("Player State", if (isBuffering) "Buffering/Loading" else if (isPlayingNow) "Playing" else "Paused/Stopped")
+            StatText("Timecode", "${currentTime / 1000}s / ${currentLength / 1000}s (buf ${bufferedPositionMs / 1000}s)")
+            StatText("Player State", if (isBuffering) "Buffering/Loading" else if (exoPlayer.isPlaying) "Playing" else "Paused/Stopped")
         }
     }
 }
@@ -3440,8 +3883,146 @@ private fun formatTimecode(ms: Long): String {
     val minutes = (totalSeconds % 3600) / 60
     val seconds = totalSeconds % 60
     return if (hours > 0) {
-        String.format("%d:%02d:%02d", hours, minutes, seconds)
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
     } else {
-        String.format("%02d:%02d", minutes, seconds)
+        String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
+}
+
+@Composable
+private fun SequenceUpNextOverlayCard(
+    match: NextSequenceStepMatch,
+    autoPlayEnabled: Boolean,
+    countdownSeconds: Int,
+    isPausedOrScrubbing: Boolean,
+    onPlayNext: (SequenceStep) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val step = match.nextStep
+    val isInDrive = step.driveFileId.isNotBlank()
+    var remainingSeconds by remember(match.sequenceId, step.id, countdownSeconds) {
+        mutableIntStateOf(countdownSeconds)
+    }
+    var hasAutoTriggered by remember(match.sequenceId, step.id) { mutableStateOf(false) }
+
+    LaunchedEffect(match.sequenceId, step.id, autoPlayEnabled, isInDrive, isPausedOrScrubbing) {
+        if (!autoPlayEnabled || !isInDrive || isPausedOrScrubbing || hasAutoTriggered) return@LaunchedEffect
+        while (remainingSeconds > 0 && !hasAutoTriggered) {
+            delay(1_000L)
+            remainingSeconds = (remainingSeconds - 1).coerceAtLeast(0)
+        }
+        if (!hasAutoTriggered && remainingSeconds == 0) {
+            hasAutoTriggered = true
+            onPlayNext(step)
+        }
+    }
+
+    Card(
+        modifier = modifier.widthIn(min = 250.dp, max = 330.dp),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceElevated.copy(alpha = 0.94f)),
+        border = BorderStroke(1.dp, SurfaceBorder)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${match.sequenceName} • Step ${match.nextStepIndex + 1} of ${match.totalSteps}",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss up next",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = buildString {
+                    append(step.title)
+                    step.year?.let { append(" ($it)") }
+                },
+                color = TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isInDrive) {
+                    Surface(
+                        onClick = {
+                            if (!hasAutoTriggered) {
+                                hasAutoTriggered = true
+                                onPlayNext(step)
+                            }
+                        },
+                        color = AccentBlue,
+                        contentColor = Color.White,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (autoPlayEnabled && !isPausedOrScrubbing) {
+                                    "Play Next (${remainingSeconds}s)"
+                                } else {
+                                    "Play Next"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        color = Color(0x26FFFFFF),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, SurfaceBorder)
+                    ) {
+                        Text(
+                            text = "Not in Drive",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Dismiss", color = TextSecondary, fontSize = 12.sp)
+                }
+            }
+        }
     }
 }

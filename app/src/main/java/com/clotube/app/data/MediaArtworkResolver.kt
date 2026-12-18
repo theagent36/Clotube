@@ -2,6 +2,7 @@ package com.clotube.app.data
 
 import android.net.Uri
 import android.util.Log
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -9,6 +10,17 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+enum class ArtworkProvenance(val rank: Int) {
+    NONE(0),
+    DRIVE_FRAME_CAPTURE(1),
+    OFFICIAL_CATALOG(2)
+}
+
+data class CanonicalArtworkEntry(
+    val url: String,
+    val provenance: ArtworkProvenance
+)
 
 @androidx.annotation.Keep
 data class MediaArtwork(
@@ -33,6 +45,70 @@ object MediaArtworkResolver {
     // In-memory cache to guarantee instant lookups across recompositions and app sessions
     private val artworkCache = ConcurrentHashMap<String, MediaArtwork>()
 
+    private const val PROVENANCE_LRU_CAPACITY = 320
+    private val provenanceLock = Any()
+    private val provenanceLru = LruCache<String, CanonicalArtworkEntry>(PROVENANCE_LRU_CAPACITY)
+
+    fun classifyProvenance(url: String?): ArtworkProvenance {
+        val clean = url?.trim().orEmpty()
+        if (clean.isBlank()) return ArtworkProvenance.NONE
+        return if (com.clotube.app.data.metadata.OnlineMetadataResolver.isDriveVideoFrameUrl(clean)) {
+            ArtworkProvenance.DRIVE_FRAME_CAPTURE
+        } else {
+            ArtworkProvenance.OFFICIAL_CATALOG
+        }
+    }
+
+    fun registerCanonicalArtwork(
+        canonicalKey: String,
+        url: String?,
+        provenance: ArtworkProvenance = classifyProvenance(url)
+    ): String {
+        val key = canonicalKey.trim()
+        val cleanUrl = url?.trim().orEmpty()
+        synchronized(provenanceLock) {
+            val existing = if (key.isNotBlank()) provenanceLru.get(key) else null
+            if (cleanUrl.isBlank()) {
+                return existing?.url.orEmpty()
+            }
+            val effectiveProvenance = if (provenance == ArtworkProvenance.NONE) {
+                classifyProvenance(cleanUrl)
+            } else {
+                provenance
+            }
+            if (existing != null && effectiveProvenance.rank < existing.provenance.rank) {
+                return existing.url
+            }
+            if (key.isNotBlank()) {
+                provenanceLru.put(key, CanonicalArtworkEntry(cleanUrl, effectiveProvenance))
+            }
+            return cleanUrl
+        }
+    }
+
+    fun resolveBestArtwork(canonicalKey: String, vararg candidates: String?): String {
+        var bestUrl = ""
+        var bestProvenance = ArtworkProvenance.NONE
+        for (candidate in candidates) {
+            val trimmed = candidate?.trim().orEmpty()
+            if (trimmed.isBlank()) continue
+            val prov = classifyProvenance(trimmed)
+            if (prov.rank > bestProvenance.rank) {
+                bestUrl = trimmed
+                bestProvenance = prov
+                if (bestProvenance == ArtworkProvenance.OFFICIAL_CATALOG) break
+            }
+        }
+        return registerCanonicalArtwork(canonicalKey, bestUrl, bestProvenance)
+    }
+
+    fun clearProvenanceCache() {
+        synchronized(provenanceLock) {
+            provenanceLru.evictAll()
+        }
+        artworkCache.clear()
+    }
+
     /**
      * Resolves official movie backdrop and poster URLs by media title and optional year.
      * Returns cached artwork immediately if previously fetched.
@@ -48,13 +124,25 @@ object MediaArtworkResolver {
         }
 
         val cacheKey = "movie:$cleanTitle"
-        artworkCache[cacheKey]?.let { return@withContext it }
+        val provenanceKey = "movie_poster_$cleanTitle"
+        artworkCache[cacheKey]?.let { cached ->
+            val best = cached.posterUrl ?: cached.backdropUrl
+            if (!best.isNullOrBlank() && classifyProvenance(best) == ArtworkProvenance.OFFICIAL_CATALOG) {
+                registerCanonicalArtwork(provenanceKey, best, ArtworkProvenance.OFFICIAL_CATALOG)
+            }
+            return@withContext cached
+        }
 
         val movieMeta = com.clotube.app.data.metadata.OnlineMetadataResolver.resolveMovie(cleanTitle)
         if (movieMeta.posterUrl.isNotBlank() && !com.clotube.app.data.metadata.OnlineMetadataResolver.isDriveVideoFrameUrl(movieMeta.posterUrl)) {
+            val lockedPoster = registerCanonicalArtwork(
+                provenanceKey,
+                movieMeta.posterUrl,
+                ArtworkProvenance.OFFICIAL_CATALOG
+            )
             val resolved = MediaArtwork(
-                backdropUrl = movieMeta.posterUrl,
-                posterUrl = movieMeta.posterUrl
+                backdropUrl = lockedPoster,
+                posterUrl = lockedPoster
             )
             artworkCache[cacheKey] = resolved
             return@withContext resolved
@@ -88,6 +176,11 @@ object MediaArtworkResolver {
                         val finalPoster = highResPoster ?: rawBackground
 
                         if (!finalPoster.isNullOrBlank() && !com.clotube.app.data.metadata.OnlineMetadataResolver.isDriveVideoFrameUrl(finalPoster)) {
+                            registerCanonicalArtwork(
+                                provenanceKey,
+                                finalPoster,
+                                ArtworkProvenance.OFFICIAL_CATALOG
+                            )
                             val resolved = MediaArtwork(
                                 backdropUrl = finalBackdrop,
                                 posterUrl = finalPoster
@@ -105,11 +198,16 @@ object MediaArtworkResolver {
         // Guaranteed fallback: IMDb Suggestion API
         val imdbArtwork = fetchImdbSuggestionArtwork(cleanTitle)
         if (imdbArtwork != null) {
+            val officialUrl = imdbArtwork.posterUrl ?: imdbArtwork.backdropUrl
+            if (!officialUrl.isNullOrBlank() && classifyProvenance(officialUrl) == ArtworkProvenance.OFFICIAL_CATALOG) {
+                registerCanonicalArtwork(provenanceKey, officialUrl, ArtworkProvenance.OFFICIAL_CATALOG)
+            }
             artworkCache[cacheKey] = imdbArtwork
             return@withContext imdbArtwork
         }
 
-        val fallback = MediaArtwork(backdropUrl = validFallback, posterUrl = validFallback)
+        val lockedOrFallback = registerCanonicalArtwork(provenanceKey, validFallback).ifBlank { null }
+        val fallback = MediaArtwork(backdropUrl = lockedOrFallback, posterUrl = lockedOrFallback)
         artworkCache[cacheKey] = fallback
         fallback
     }

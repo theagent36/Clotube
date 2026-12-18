@@ -45,6 +45,8 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -96,12 +98,18 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -109,6 +117,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -150,11 +160,14 @@ import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Tv
+import com.clotube.app.data.AppSettingsPreferences
 import com.clotube.app.data.MetadataDiskCache
 import com.clotube.app.data.MovieIndustryResolver
 import com.clotube.app.data.WatchlistManager
 import com.clotube.app.data.metadata.GlobalCatalogSearchEngine
+import com.clotube.app.data.metadata.GlobalSearchResult
 import com.clotube.app.data.metadata.OnlineMetadataResolver
+import com.clotube.app.model.WatchlistEntry
 import com.clotube.app.model.WatchlistMediaType
 import com.clotube.app.model.WatchlistStatus
 import com.clotube.app.model.toMovie
@@ -217,13 +230,12 @@ fun HomeFilterChipsRow(
     onFilterSelected: (HomeCatalogFilter) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+    LazyRow(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        HomeCatalogFilter.values().forEach { filter ->
+        items(HomeCatalogFilter.values()) { filter ->
             val isSelected = selectedFilter == filter
             val backgroundColor by animateColorAsState(
                 targetValue = if (isSelected) Color.White else SurfaceDefault,
@@ -277,10 +289,27 @@ fun HomeScreen(
     onResumePlayback: ((fileId: String, title: String, seriesId: String?, positionMs: Long) -> Unit)? = null,
     onNavigateToSettings: () -> Unit = { viewModel.selectTab(NavigationTab.SETTINGS) },
     onNavigateToSeriesDetail: ((seriesId: String, autoPlayEpisodeId: String?) -> Unit)? = null,
-    onPlayMovie: ((fileId: String) -> Unit)? = null
+    onPlayMovie: ((fileId: String) -> Unit)? = null,
+    onNavigateToDiscoverExpanded: ((feedKey: String, title: String, genreId: Int?) -> Unit)? = null,
+    onOpenDiscoverTitleDetail: ((GlobalSearchResult) -> Unit)? = null,
+    onOpenSearch: (() -> Unit)? = null,
+    onOpenTitleDetail: ((
+        title: String,
+        mediaType: WatchlistMediaType,
+        imdbId: String,
+        tmdbId: Int?,
+        year: String,
+        posterUrl: String,
+        backdropUrl: String,
+        driveMovieId: String,
+        driveSeriesId: String
+    ) -> Unit)? = null,
+    highlightedWatchlistEntryId: String? = null,
+    onWatchlistHighlightConsumed: (() -> Unit)? = null
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val heroState by viewModel.heroSlotState.collectAsState()
+    val cwShelfItems by viewModel.continueWatchingShelfState.collectAsState()
     val driveMovies by viewModel.moviesList.collectAsState()
     val driveSeries by viewModel.seriesList.collectAsState()
     var showAccountDialog by remember { mutableStateOf(false) }
@@ -366,6 +395,14 @@ fun HomeScreen(
     var isFetchingFolders by remember { mutableStateOf(false) }
 
     val context = androidx.compose.ui.platform.LocalContext.current
+    val groupMoviesByLanguage by remember(context) {
+        AppSettingsPreferences.groupMoviesByLanguageFlow(context)
+    }.collectAsState(initial = true)
+    LaunchedEffect(groupMoviesByLanguage) {
+        if (!groupMoviesByLanguage && selectedMovieLanguage != "All") {
+            selectedMovieLanguage = "All"
+        }
+    }
     val activity = remember(context) {
         var ctx = context
         while (ctx is android.content.ContextWrapper) {
@@ -416,67 +453,6 @@ fun HomeScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
         containerColor = CanvasDeep,
-        topBar = {
-            if (uiState.currentTab == NavigationTab.LIBRARY) {
-                TopAppBar(
-                    modifier = Modifier.statusBarsPadding(),
-                    windowInsets = WindowInsets(0, 0, 0, 0),
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = CanvasDeep,
-                        titleContentColor = Color.White
-                    ),
-                    title = {
-                        Text(
-                            text = "Clotube",
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                    },
-                    actions = {
-                        // Profile / Sign-in Avatar on far right
-                        Box(modifier = Modifier.padding(start = 4.dp, end = 12.dp)) {
-                            IconButton(
-                                onClick = {
-                                    if (uiState.isSignedIn || currentUser != null) {
-                                        showAccountDialog = true
-                                    } else {
-                                        if (activity != null) {
-                                            com.clotube.app.auth.GoogleAuthManager.launchGoogleSignIn(activity, signInLauncher)
-                                        } else {
-                                            com.clotube.app.auth.GoogleAuthManager.launchGoogleSignIn(context, signInLauncher)
-                                        }
-                                    }
-                                },
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .border(1.dp, SurfaceBorder, CircleShape)
-                            ) {
-                                val photo = currentUser?.photoUrl ?: uiState.userAvatarUrl
-                                if ((uiState.isSignedIn || currentUser != null) && photo != null) {
-                                    AsyncImage(
-                                        model = photo,
-                                        contentDescription = "Profile",
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(CircleShape),
-                                        contentScale = ContentScale.Crop
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.AccountCircle,
-                                        contentDescription = if (uiState.isSignedIn || currentUser != null) "Profile" else "Sign In",
-                                        tint = if (uiState.isSignedIn || currentUser != null) AccentBlue else Color(0xFF94A3B8),
-                                        modifier = Modifier.size(24.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                )
-            }
-        },
         bottomBar = {
             ClassyBottomBar(
                 selectedTab = uiState.currentTab,
@@ -491,29 +467,115 @@ fun HomeScreen(
             )
         }
     ) { paddingValues ->
-        BackHandler(enabled = uiState.currentTab != NavigationTab.LIBRARY) {
-            viewModel.selectTab(NavigationTab.LIBRARY)
+        val canNavigateBackInApp by viewModel.canNavigateBackInApp.collectAsState()
+        BackHandler(enabled = canNavigateBackInApp) {
+            viewModel.popTabHistory()
         }
 
         val isHomeVisible = uiState.currentTab == NavigationTab.LIBRARY
+        val isWatchlistVisible = uiState.currentTab == NavigationTab.WATCHLIST
+        var hasOpenedWatchlist by rememberSaveable { mutableStateOf(isWatchlistVisible) }
+        if (isWatchlistVisible && !hasOpenedWatchlist) {
+            hasOpenedWatchlist = true
+        }
+        LaunchedEffect(uiState.isInitialLoading) {
+            if (!uiState.isInitialLoading && !hasOpenedWatchlist) {
+                delay(350L)
+                hasOpenedWatchlist = true
+            }
+        }
 
         Box(modifier = Modifier.fillMaxSize()) {
-            // 1. Persistently Mounted Home Feed
+            // 1. Persistently Mounted Home Feed (TopAppBar inside Home column keeps Scaffold paddingValues constant across tab switches)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .zIndex(if (isHomeVisible) 1f else 0f)
                     .graphicsLayer {
                         alpha = if (isHomeVisible) 1f else 0f
                     }
-                    .then(if (!isHomeVisible) Modifier.zIndex(-1f) else Modifier.zIndex(0f))
+                    .then(
+                        if (isHomeVisible) {
+                            Modifier.pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(PointerEventPass.Final)
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
             ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    TopAppBar(
+                        modifier = Modifier.statusBarsPadding(),
+                        windowInsets = WindowInsets(0, 0, 0, 0),
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = CanvasDeep,
+                            titleContentColor = Color.White
+                        ),
+                        title = {
+                            Text(
+                                text = "Clotube",
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        },
+                        actions = {
+                            // Profile / Sign-in Avatar on far right
+                            Box(modifier = Modifier.padding(start = 4.dp, end = 12.dp)) {
+                                IconButton(
+                                    onClick = {
+                                        if (uiState.isSignedIn || currentUser != null) {
+                                            showAccountDialog = true
+                                        } else {
+                                            if (activity != null) {
+                                                com.clotube.app.auth.GoogleAuthManager.launchGoogleSignIn(activity, signInLauncher)
+                                            } else {
+                                                com.clotube.app.auth.GoogleAuthManager.launchGoogleSignIn(context, signInLauncher)
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .border(1.dp, SurfaceBorder, CircleShape)
+                                ) {
+                                    val photo = currentUser?.photoUrl ?: uiState.userAvatarUrl
+                                    if ((uiState.isSignedIn || currentUser != null) && photo != null) {
+                                        AsyncImage(
+                                            model = photo,
+                                            contentDescription = "Profile",
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(CircleShape),
+                                            contentScale = ContentScale.Crop
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.AccountCircle,
+                                            contentDescription = if (uiState.isSignedIn || currentUser != null) "Profile" else "Sign In",
+                                            tint = if (uiState.isSignedIn || currentUser != null) AccentBlue else Color(0xFF94A3B8),
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    )
                 Crossfade(
                     targetState = uiState.isInitialLoading,
                     animationSpec = tween(durationMillis = 280),
-                    label = "HomeSkeletonCrossfade"
+                    label = "HomeSkeletonCrossfade",
+                    modifier = Modifier.weight(1f).fillMaxWidth()
                 ) { initialLoading ->
                     if (initialLoading) {
-                        HomeSkeletonScreen(contentPadding = paddingValues)
+                        HomeSkeletonScreen(
+                            contentPadding = PaddingValues(bottom = paddingValues.calculateBottomPadding())
+                        )
                     } else {
             val searchQuery = uiState.searchQuery.trim()
             val rawMovies = uiState.filteredVideos
@@ -559,9 +621,7 @@ fun HomeScreen(
             }
 
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = paddingValues.calculateTopPadding())
+                modifier = Modifier.fillMaxSize()
             ) {
                 // Top Filter Chips pinned below App Bar
                 HomeFilterChipsRow(
@@ -662,7 +722,7 @@ fun HomeScreen(
                                 )
                             } else {
                                 Column(modifier = Modifier.fillMaxSize()) {
-                                    if (orderedLanguages.size > 1) {
+                                    if (groupMoviesByLanguage && orderedLanguages.size > 1) {
                                         LazyRow(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -714,7 +774,7 @@ fun HomeScreen(
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalArrangement = Arrangement.spacedBy(14.dp)
                                     ) {
-                                        if (selectedMovieLanguage == "All" && orderedLanguages.size > 1) {
+                                        if (groupMoviesByLanguage && selectedMovieLanguage == "All" && orderedLanguages.size > 1) {
                                             orderedLanguages.forEach { languageSection ->
                                                 val sectionMovies = moviesByLanguage[languageSection].orEmpty()
                                                 if (sectionMovies.isNotEmpty()) {
@@ -765,7 +825,7 @@ fun HomeScreen(
                                                 }
                                             }
                                         } else {
-                                            val targetMovies = if (selectedMovieLanguage != "All") {
+                                            val targetMovies = if (groupMoviesByLanguage && selectedMovieLanguage != "All") {
                                                 moviesByLanguage[selectedMovieLanguage].orEmpty()
                                             } else {
                                                 displayMovies
@@ -800,11 +860,11 @@ fun HomeScreen(
                             // Full-screen Cinematic List of All TV Series (Continue Watching hidden)
                             if (displaySeries.isEmpty() && !uiState.isInitialLoading && !uiState.isLoading) {
                                 CatalogEmptyView(
-                                    title = if (searchQuery.isNotBlank()) "No Matching Series Found" else "No TV Series Found",
+                                    title = if (searchQuery.isNotBlank()) "No Matching Series Found" else "No Series Found",
                                     subtitle = if (searchQuery.isNotBlank()) {
-                                        "No TV series found matching \"$searchQuery\". Try searching by title or genre tag."
+                                        "No series found matching \"$searchQuery\". Try searching by title or genre tag."
                                     } else {
-                                        "Place TV series folders inside Google Drive > 'Series' folder."
+                                        "Place series folders inside Google Drive > 'Series' folder."
                                     },
                                     isSearchActive = searchQuery.isNotBlank(),
                                     onClearSearch = { viewModel.onSearchQueryChanged("") },
@@ -850,117 +910,164 @@ fun HomeScreen(
                         }
 
                         else -> {
-                            // "All": Displays the "Continue Watching" card (if in progress) followed by horizontal preview carousels for Movies and TV Series
+                            // "All": Hero Carousel + Continue Watching Shelf + Movies/Series preview carousels
+                            val heroFeaturedMovies = remember(displayMovies) {
+                                displayMovies.map { it.toMovie() }
+                            }
+                            fun openCwItem(item: ContinueWatchingDisplayData) {
+                                android.util.Log.i("ClotubePlayer", "--> Home ContinueWatching clicked: isSeries=${item.isSeries}, seriesId=${item.seriesId}, mediaId=${item.mediaId}")
+                                if (item.isSeries || !item.seriesId.isNullOrBlank()) {
+                                    val candidateSeriesId = item.seriesId?.trim()?.ifBlank { null }
+                                    val resolvedFromCatalog = if (candidateSeriesId != null && (uiState.tvSeriesList.isEmpty() || uiState.tvSeriesList.any { it.id == candidateSeriesId })) {
+                                        candidateSeriesId
+                                    } else {
+                                        uiState.tvSeriesList.firstOrNull { s ->
+                                            s.seasons.any { season -> season.episodes.any { ep -> ep.id == item.mediaId } }
+                                        }?.id ?: candidateSeriesId
+                                    }
+                                    val targetSeriesId = resolvedFromCatalog
+                                        ?: viewModel.getSeriesIdForEpisode(item.mediaId, item.seriesTitle.ifBlank { item.displayHeader })
+                                        ?: viewModel.getDefaultSeriesId()
+                                        ?: ""
+
+                                    if (targetSeriesId.isNotBlank()) {
+                                        if (onNavigateToSeriesDetail != null) {
+                                            onNavigateToSeriesDetail(targetSeriesId, item.mediaId)
+                                        } else if (onResumePlayback != null) {
+                                            onResumePlayback(item.mediaId, item.displayTitle, targetSeriesId, item.currentPositionMs)
+                                        } else {
+                                            val matchedSeries = uiState.tvSeriesList.find { it.id == targetSeriesId }
+                                            if (matchedSeries != null) {
+                                                onSeriesSelected(matchedSeries)
+                                            }
+                                        }
+                                    }
+                                } else if (item.mediaId.isNotBlank()) {
+                                    if (onPlayMovie != null) {
+                                        onPlayMovie(item.mediaId)
+                                    } else if (onResumePlayback != null) {
+                                        onResumePlayback(item.mediaId, item.displayHeader, null, item.currentPositionMs)
+                                    } else {
+                                        val movie = viewModel.getMovieById(item.mediaId)
+                                        if (movie != null) {
+                                            onVideoSelected(movie)
+                                        }
+                                    }
+                                }
+                            }
+
                             LazyColumn(
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(bottom = 110.dp)
                             ) {
                                 item(key = "home_hero_billboard") {
-                                    when (val state = heroState) {
-                                        is HeroSlotState.Resolving -> {
-                                            ShimmerHeroBillboard()
-                                        }
-                                        is HeroSlotState.ContinueWatching -> {
-                                            val item = state.item
-                                            ContinueWatchingCard(
-                                                data = item,
-                                                onResumeClick = {
-                                                    android.util.Log.i("ClotubePlayer", "--> Home ContinueWatching clicked: isSeries=${item.isSeries}, seriesId=${item.seriesId}, mediaId=${item.mediaId}")
-                                                    if (item.isSeries || !item.seriesId.isNullOrBlank()) {
-                                                        val candidateSeriesId = item.seriesId?.trim()?.ifBlank { null }
-                                                        val resolvedFromCatalog = if (candidateSeriesId != null && (uiState.tvSeriesList.isEmpty() || uiState.tvSeriesList.any { it.id == candidateSeriesId })) {
-                                                            candidateSeriesId
-                                                        } else {
-                                                            uiState.tvSeriesList.firstOrNull { s ->
-                                                                s.seasons.any { season -> season.episodes.any { ep -> ep.id == item.mediaId } }
-                                                            }?.id ?: candidateSeriesId
-                                                        }
-                                                        val targetSeriesId = resolvedFromCatalog
-                                                            ?: viewModel.getSeriesIdForEpisode(item.mediaId, item.seriesTitle.ifBlank { item.displayHeader })
-                                                            ?: viewModel.getDefaultSeriesId()
-                                                            ?: ""
-
-                                                        if (targetSeriesId.isNotBlank()) {
-                                                            if (onNavigateToSeriesDetail != null) {
-                                                                onNavigateToSeriesDetail(targetSeriesId, item.mediaId)
-                                                            } else if (onResumePlayback != null) {
-                                                                onResumePlayback(item.mediaId, item.displayTitle, targetSeriesId, item.currentPositionMs)
-                                                            } else {
-                                                                val matchedSeries = uiState.tvSeriesList.find { it.id == targetSeriesId }
-                                                                if (matchedSeries != null) {
-                                                                    onSeriesSelected(matchedSeries)
-                                                                }
-                                                            }
-                                                        }
-                                                    } else if (item.mediaId.isNotBlank()) {
-                                                        if (onPlayMovie != null) {
-                                                            onPlayMovie(item.mediaId)
-                                                        } else if (onResumePlayback != null) {
-                                                            onResumePlayback(item.mediaId, item.displayHeader, null, item.currentPositionMs)
-                                                        } else {
-                                                            val movie = viewModel.getMovieById(item.mediaId)
-                                                            if (movie != null) {
-                                                                onVideoSelected(movie)
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            )
-                                        }
-                                        is HeroSlotState.FeaturedFallback -> {
-                                            val featuredMovie = state.movie
-                                            val videoItem = remember(featuredMovie, uiState.moviesList) {
-                                                uiState.moviesList.firstOrNull { it.id == featuredMovie.id } ?: featuredMovie.toVideoItem()
+                                    HeroCarouselSection(
+                                        heroState = heroState,
+                                        movies = heroFeaturedMovies,
+                                        series = displaySeries,
+                                        onResumeContinueWatching = { openCwItem(it) },
+                                        onDismissContinueWatching = { viewModel.dismissContinueWatchingItem(it) },
+                                        onWatchFeaturedMovie = { featuredMovie ->
+                                            val videoItem = uiState.moviesList.firstOrNull { it.id == featuredMovie.id }
+                                                ?: featuredMovie.toVideoItem()
+                                            if (onPlayMovie != null) onPlayMovie(featuredMovie.id) else onVideoSelected(videoItem)
+                                        },
+                                        onOpenFeaturedSeries = { featuredSeries ->
+                                            if (onNavigateToSeriesDetail != null) {
+                                                onNavigateToSeriesDetail(featuredSeries.id, null)
+                                            } else {
+                                                onSeriesSelected(featuredSeries)
                                             }
-                                            FeaturedHeroBanner(
-                                                movie = featuredMovie,
-                                                onWatchMovie = {
-                                                    if (onPlayMovie != null) onPlayMovie(featuredMovie.id) else onVideoSelected(videoItem)
-                                                },
-                                                onInspect = {
-                                                    if (onPlayMovie != null) onPlayMovie(featuredMovie.id) else onVideoSelected(videoItem)
-                                                },
-                                                downloadStatus = allDownloadRecords[featuredMovie.id]?.status,
-                                                downloadProgress = allDownloadRecords[featuredMovie.id]?.progressFraction ?: 0f,
-                                                onDownloadClick = { handleMovieDownloadAction(videoItem) }
-                                            )
                                         }
+                                    )
+                                }
+
+                                if (cwShelfItems.isNotEmpty()) {
+                                    item(key = "home_continue_watching_shelf") {
+                                        ContinueWatchingShelf(
+                                            items = cwShelfItems,
+                                            onItemClick = { openCwItem(it) },
+                                            onDismissItem = { viewModel.dismissContinueWatchingItem(it) }
+                                        )
                                     }
                                 }
 
                                 if (displayMovies.isNotEmpty()) {
-                                    item(key = "home_movies_preview") {
-                                        SectionHeader(
-                                            title = "Movies",
-                                            onSeeAllClick = {
-                                                selectedMovieLanguage = "All"
-                                                viewModel.selectFilter(HomeCatalogFilter.MOVIES.title)
-                                            }
-                                        )
-                                        LazyRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(14.dp)
-                                        ) {
-                                            items(
-                                                items = displayMovies,
-                                                key = { item -> item.id },
-                                                contentType = { "movie_card" }
-                                            ) { movie ->
-                                                MovieCard(
-                                                    movie = movie,
-                                                    onClick = {
-                                                        if (onPlayMovie != null) {
-                                                            onPlayMovie(movie.id)
-                                                        } else {
-                                                            onVideoSelected(movie)
+                                    if (groupMoviesByLanguage && orderedLanguages.size > 1) {
+                                        orderedLanguages.forEach { languageSection ->
+                                            val sectionMovies = moviesByLanguage[languageSection].orEmpty()
+                                            if (sectionMovies.isNotEmpty()) {
+                                                item(key = "home_movies_section_$languageSection") {
+                                                    SectionHeader(
+                                                        title = languageSection,
+                                                        onSeeAllClick = {
+                                                            selectedMovieLanguage = languageSection
+                                                            viewModel.selectFilter(HomeCatalogFilter.MOVIES.title)
                                                         }
-                                                    },
-                                                    modifier = Modifier.width(220.dp),
-                                                    downloadStatus = allDownloadRecords[movie.id]?.status,
-                                                    downloadProgress = allDownloadRecords[movie.id]?.progressFraction ?: 0f,
-                                                    onDownloadClick = { handleMovieDownloadAction(movie) }
-                                                )
+                                                    )
+                                                    LazyRow(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                                                    ) {
+                                                        items(
+                                                            items = sectionMovies,
+                                                            key = { item -> "sec_${languageSection}_${item.id}" },
+                                                            contentType = { "movie_card" }
+                                                        ) { movie ->
+                                                            MovieCard(
+                                                                movie = movie,
+                                                                onClick = {
+                                                                    if (onPlayMovie != null) {
+                                                                        onPlayMovie(movie.id)
+                                                                    } else {
+                                                                        onVideoSelected(movie)
+                                                                    }
+                                                                },
+                                                                modifier = Modifier.width(220.dp),
+                                                                downloadStatus = allDownloadRecords[movie.id]?.status,
+                                                                downloadProgress = allDownloadRecords[movie.id]?.progressFraction ?: 0f,
+                                                                onDownloadClick = { handleMovieDownloadAction(movie) }
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        item(key = "home_movies_preview") {
+                                            SectionHeader(
+                                                title = "Movies",
+                                                onSeeAllClick = {
+                                                    selectedMovieLanguage = "All"
+                                                    viewModel.selectFilter(HomeCatalogFilter.MOVIES.title)
+                                                }
+                                            )
+                                            LazyRow(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                                            ) {
+                                                items(
+                                                    items = displayMovies,
+                                                    key = { item -> item.id },
+                                                    contentType = { "movie_card" }
+                                                ) { movie ->
+                                                    MovieCard(
+                                                        movie = movie,
+                                                        onClick = {
+                                                            if (onPlayMovie != null) {
+                                                                onPlayMovie(movie.id)
+                                                            } else {
+                                                                onVideoSelected(movie)
+                                                            }
+                                                        },
+                                                        modifier = Modifier.width(220.dp),
+                                                        downloadStatus = allDownloadRecords[movie.id]?.status,
+                                                        downloadProgress = allDownloadRecords[movie.id]?.progressFraction ?: 0f,
+                                                        onDownloadClick = { handleMovieDownloadAction(movie) }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1002,9 +1109,9 @@ fun HomeScreen(
                                         CatalogEmptyView(
                                             title = if (searchQuery.isNotBlank()) "No Matching Media Found" else "Dedicated Folders Empty",
                                             subtitle = if (searchQuery.isNotBlank()) {
-                                                "No movies or TV shows found matching \"$searchQuery\". Try searching by title or genre tag."
+                                                "No movies or series found matching \"$searchQuery\". Try searching by title or genre tag."
                                             } else {
-                                                "Clotube enforces strict folder isolation. Place movie files inside Google Drive > 'Movies', and TV show folders inside Google Drive > 'Series'. Personal videos elsewhere in Drive are never accessed."
+                                                "Clotube enforces strict folder isolation. Place movie files inside Google Drive > 'Movies', and series folders inside Google Drive > 'Series'. Personal videos elsewhere in Drive are never accessed."
                                             },
                                             isSearchActive = searchQuery.isNotBlank(),
                                             onClearSearch = { viewModel.onSearchQueryChanged("") },
@@ -1034,13 +1141,40 @@ fun HomeScreen(
                 }
             }
         }
+            }
+            if (!isHomeVisible) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                    )
+                }
     }
 }
 }
 
         // 2. Overlaid Tab Destinations
         if (uiState.currentTab == NavigationTab.RECENT) {
-            RecentScreen(
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(1f)
+                    .background(CanvasDeep)
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Final)
+                            }
+                        }
+                    }
+            ) {
+                RecentScreen(
                 playbackHistoryManager = viewModel.playbackHistoryManager,
                 viewModel = viewModel,
                 moviesList = uiState.movies.ifEmpty { uiState.moviesList.map { it.toMovie() } },
@@ -1085,69 +1219,91 @@ fun HomeScreen(
                     .fillMaxSize()
                     .padding(bottom = paddingValues.calculateBottomPadding())
             )
+            }
         } else if (uiState.currentTab == NavigationTab.SEARCH) {
-            val effectiveDriveMovies = remember(uiState.movies, uiState.videos, driveMovies) {
-                uiState.movies
-                    .ifEmpty { uiState.videos.map { it.toMovie() } }
-                    .ifEmpty { driveMovies }
-            }
-            val effectiveDriveSeries = remember(uiState.tvSeriesList, driveSeries) {
-                uiState.tvSeriesList.ifEmpty { driveSeries }
-            }
-            SearchScreen(
-                viewModel = viewModel,
-                moviesList = effectiveDriveMovies,
-                seriesList = effectiveDriveSeries,
-                onMovieSelected = { movie ->
-                    if (onPlayMovie != null) {
-                        onPlayMovie(movie.id)
-                    } else {
-                        val matchedMovie = uiState.moviesList.find { it.id == movie.id }
-                            ?: uiState.videos.find { it.id == movie.id }
-                        if (matchedMovie != null) {
-                            onVideoSelected(matchedMovie)
-                        } else {
-                            onVideoSelected(
-                                VideoItem(
-                                    id = movie.id,
-                                    displayTitle = movie.title,
-                                    durationFormatted = movie.formattedDuration,
-                                    fileSizeFormatted = movie.fileSize,
-                                    genreFormatted = movie.genre,
-                                    resolutionBadge = movie.resolution,
-                                    streamUri = movie.streamUri,
-                                    thumbnailUrl = movie.thumbnailUrl.orEmpty()
-                                )
-                            )
-                        }
-                    }
-                },
-                onSeriesSelected = { series ->
-                    if (onNavigateToSeriesDetail != null) {
-                        onNavigateToSeriesDetail(series.id, null)
-                    } else {
-                        onSeriesSelected(series)
-                    }
-                },
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(bottom = paddingValues.calculateBottomPadding())
-            )
-        } else if (uiState.currentTab == NavigationTab.WATCHLIST) {
-            val effectiveDriveMovies = remember(uiState.movies, uiState.videos, driveMovies) {
-                uiState.movies
-                    .ifEmpty { uiState.videos.map { it.toMovie() } }
-                    .ifEmpty { driveMovies }
+                    .zIndex(1f)
+                    .background(CanvasDeep)
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Final)
+                            }
+                        }
+                    }
+            ) {
+                DiscoverScreen(
+                    viewModel = viewModel,
+                    onPlayMovie = { fileId ->
+                        if (onPlayMovie != null) {
+                            onPlayMovie(fileId)
+                        } else {
+                            val matchedMovie = uiState.moviesList.find { it.id == fileId }
+                                ?: uiState.videos.find { it.id == fileId }
+                            if (matchedMovie != null) {
+                                onVideoSelected(matchedMovie)
+                            }
+                        }
+                    },
+                    onNavigateToSeriesDetail = { seriesId ->
+                        if (onNavigateToSeriesDetail != null) {
+                            onNavigateToSeriesDetail(seriesId, null)
+                        } else {
+                            val matched = uiState.tvSeriesList.find { it.id == seriesId }
+                            if (matched != null) onSeriesSelected(matched)
+                        }
+                    },
+                    onOpenViewAll = { feedKey, title, genreId ->
+                        onNavigateToDiscoverExpanded?.invoke(feedKey, title, genreId)
+                    },
+                    onOpenSearch = {
+                        onOpenSearch?.invoke()
+                    },
+                    onOpenTitleDetail = { result ->
+                        if (onOpenDiscoverTitleDetail != null) {
+                            onOpenDiscoverTitleDetail(result)
+                        } else if (onOpenTitleDetail != null) {
+                            val resolvedImdb = when {
+                                result.id.startsWith("imdb_") -> result.id.removePrefix("imdb_")
+                                result.id.startsWith("tt") -> result.id
+                                else -> ""
+                            }
+                            val resolvedTmdb = when {
+                                result.id.startsWith("tmdb_movie_") -> result.id.removePrefix("tmdb_movie_").toIntOrNull()
+                                result.id.startsWith("tmdb_tv_") -> result.id.removePrefix("tmdb_tv_").toIntOrNull()
+                                else -> null
+                            }
+                            val dMovieId = result.driveMovie?.id
+                                ?: if (result.isInDrive && result.mediaType == WatchlistMediaType.MOVIE) result.id else ""
+                            val dSeriesId = result.driveSeries?.id
+                                ?: if (result.isInDrive && result.mediaType == WatchlistMediaType.SERIES) result.id else ""
+                            onOpenTitleDetail(
+                                result.title,
+                                result.mediaType,
+                                resolvedImdb,
+                                resolvedTmdb,
+                                result.year,
+                                result.posterUrl,
+                                result.backdropUrl,
+                                dMovieId,
+                                dSeriesId
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = paddingValues.calculateBottomPadding())
+                )
             }
-            val effectiveDriveSeries = remember(uiState.tvSeriesList, driveSeries) {
-                uiState.tvSeriesList.ifEmpty { driveSeries }
-            }
-            WatchlistScreen(
-                moviesList = effectiveDriveMovies,
-                seriesList = effectiveDriveSeries,
-                onMovieSelected = { entry ->
-                    val matchedMovie = uiState.moviesList.find { it.id == entry.id }
-                        ?: uiState.videos.find { it.id == entry.id }
+        }
+        if (hasOpenedWatchlist) {
+            val handleWatchlistMovie = remember(viewModel, onVideoSelected, onPlayMovie) {
+                { entry: WatchlistEntry ->
+                    val snapshotUi = viewModel.uiState.value
+                    val matchedMovie = snapshotUi.moviesList.find { it.id == entry.id }
+                        ?: snapshotUi.videos.find { it.id == entry.id }
                     if (matchedMovie != null) {
                         onVideoSelected(matchedMovie)
                     } else if (onPlayMovie != null) {
@@ -1166,19 +1322,63 @@ fun HomeScreen(
                             )
                         )
                     }
-                },
-                onSeriesSelected = { entry ->
-                    val matchedSeries = uiState.tvSeriesList.find { it.id == entry.id }
+                }
+            }
+            val handleWatchlistSeries = remember(viewModel, onSeriesSelected, onNavigateToSeriesDetail) {
+                { entry: WatchlistEntry ->
+                    val matchedSeries = viewModel.seriesList.value.find { it.id == entry.id }
+                        ?: viewModel.uiState.value.tvSeriesList.find { it.id == entry.id }
                     if (matchedSeries != null) {
                         onSeriesSelected(matchedSeries)
                     } else if (onNavigateToSeriesDetail != null) {
                         onNavigateToSeriesDetail(entry.id, null)
                     }
-                },
+                }
+            }
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(bottom = paddingValues.calculateBottomPadding())
-            )
+                    .zIndex(if (isWatchlistVisible) 1f else 0f)
+                    .graphicsLayer { alpha = if (isWatchlistVisible) 1f else 0f }
+                    .then(
+                        if (isWatchlistVisible) {
+                            Modifier.pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(PointerEventPass.Final)
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
+            ) {
+                WatchlistTabHost(
+                    viewModel = viewModel,
+                    onPlayMovieEntry = handleWatchlistMovie,
+                    onOpenSeriesEntry = handleWatchlistSeries,
+                    onOpenTitleDetail = onOpenTitleDetail,
+                    highlightedEntryId = highlightedWatchlistEntryId,
+                    onHighlightConsumed = onWatchlistHighlightConsumed,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = paddingValues.calculateBottomPadding())
+                )
+                if (!isWatchlistVisible) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                    )
+                }
+            }
         }
     }
     }
@@ -1587,6 +1787,7 @@ private fun SectionHeader(
  * 16:9 Cinematic Movie Card with internal scrim gradient overlay.
  * Title and metadata are rendered directly inside the thumbnail canvas on a bottom scrim.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MovieCard(
     movie: VideoItem,
@@ -1597,6 +1798,7 @@ fun MovieCard(
     onDownloadClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val revision = WatchlistManager.watchlistRevision
     val currentStatus = WatchlistManager.getStatus(movie.id, movie.displayTitle)
     var showBottomSheet by remember { mutableStateOf(false) }
@@ -1639,10 +1841,14 @@ fun MovieCard(
             .aspectRatio(16f / 9f)
             .appleTvPressable(interactionSource, pressedScale = 0.96f)
             .clip(RoundedCornerShape(14.dp))
-            .clickable(
+            .combinedClickable(
                 interactionSource = interactionSource,
                 indication = ripple(bounded = true),
-                onClick = onClick
+                onClick = onClick,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    showBottomSheet = true
+                }
             ),
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceDefault),
@@ -1828,6 +2034,7 @@ fun MovieCard(
                     posterUrl = movie.thumbnailUrl,
                     genre = movie.genreFormatted
                 )
+                com.clotube.app.data.DriveWatchlistSync.getInstance(context).enqueuePush()
             },
             onDismiss = { showBottomSheet = false }
         )
@@ -1850,6 +2057,7 @@ private fun extractYearFromTitle(title: String): String? {
  * Displays a full-bleed poster canvas, 30% bottom subtle shadow scrim, optional 4K HDR tag,
  * and clean title/year typography directly below the poster card.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MoviePosterCard(
     movie: VideoItem,
@@ -1860,6 +2068,7 @@ fun MoviePosterCard(
     onDownloadClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val revision = WatchlistManager.watchlistRevision
     val currentStatus = WatchlistManager.getStatus(movie.id, movie.displayTitle)
     var showBottomSheet by remember { mutableStateOf(false) }
@@ -1910,10 +2119,14 @@ fun MoviePosterCard(
         modifier = modifier
             .fillMaxWidth()
             .appleTvPressable(interactionSource, pressedScale = 0.96f)
-            .clickable(
+            .combinedClickable(
                 interactionSource = interactionSource,
                 indication = ripple(bounded = false),
-                onClick = onClick
+                onClick = onClick,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    showBottomSheet = true
+                }
             )
     ) {
         // 2:3 Portrait Poster Card
@@ -2108,6 +2321,7 @@ fun MoviePosterCard(
                     posterUrl = movie.thumbnailUrl,
                     genre = movie.genreFormatted
                 )
+                com.clotube.app.data.DriveWatchlistSync.getInstance(context).enqueuePush()
             },
             onDismiss = { showBottomSheet = false }
         )
@@ -2118,6 +2332,7 @@ fun MoviePosterCard(
  * 16:9 Cinematic TV Series Card with internal scrim gradient overlay.
  * Title and metadata are rendered directly inside the thumbnail canvas on a bottom scrim.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SeriesCard(
     series: TvSeries,
@@ -2125,6 +2340,7 @@ fun SeriesCard(
     modifier: Modifier = Modifier.width(220.dp)
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val revision = WatchlistManager.watchlistRevision
     val currentStatus = WatchlistManager.getStatus(series.id, series.title)
     var showBottomSheet by remember { mutableStateOf(false) }
@@ -2181,10 +2397,14 @@ fun SeriesCard(
             .aspectRatio(16f / 9f)
             .appleTvPressable(interactionSource, pressedScale = 0.96f)
             .clip(RoundedCornerShape(14.dp))
-            .clickable(
+            .combinedClickable(
                 interactionSource = interactionSource,
                 indication = ripple(bounded = true),
-                onClick = onClick
+                onClick = onClick,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    showBottomSheet = true
+                }
             ),
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceDefault),
@@ -2377,6 +2597,7 @@ fun SeriesCard(
                     backdropUrl = series.backdropUrl ?: "",
                     genre = series.genre
                 )
+                com.clotube.app.data.DriveWatchlistSync.getInstance(context).enqueuePush()
             },
             onDismiss = { showBottomSheet = false }
         )
@@ -2626,12 +2847,19 @@ fun SeriesOverlayCard(
 /**
  * 2:3 Vertical Portrait Poster Movie Card for Domain Movie model.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MoviePosterCard(
     movie: Movie,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val revision = WatchlistManager.watchlistRevision
+    val currentStatus = WatchlistManager.getStatus(movie.id, movie.title)
+    var showBottomSheet by remember { mutableStateOf(false) }
+
     val is4k = movie.resolution.contains("4K", ignoreCase = true) ||
                movie.resolution.contains("2160", ignoreCase = true)
 
@@ -2644,10 +2872,14 @@ fun MoviePosterCard(
         modifier = modifier
             .fillMaxWidth()
             .appleTvPressable(interactionSource, pressedScale = 0.96f)
-            .clickable(
+            .combinedClickable(
                 interactionSource = interactionSource,
                 indication = ripple(bounded = false),
-                onClick = onClick
+                onClick = onClick,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    showBottomSheet = true
+                }
             )
     ) {
         Card(
@@ -2736,6 +2968,26 @@ fun MoviePosterCard(
             )
         }
     }
+
+    if (showBottomSheet) {
+        WatchlistStatusBottomSheet(
+            title = movie.title,
+            currentStatus = currentStatus,
+            onSelectStatus = { newStatus ->
+                WatchlistManager.setStatus(
+                    context = context,
+                    id = movie.id,
+                    title = movie.title,
+                    mediaType = WatchlistMediaType.MOVIE,
+                    status = newStatus,
+                    posterUrl = movie.thumbnailUrl.orEmpty(),
+                    genre = movie.genre
+                )
+                com.clotube.app.data.DriveWatchlistSync.getInstance(context).enqueuePush()
+            },
+            onDismiss = { showBottomSheet = false }
+        )
+    }
 }
 
 /**
@@ -2744,6 +2996,7 @@ fun MoviePosterCard(
  * Left 40%: Series Backdrop with right-edge blending gradient
  * Right 60%: Title in 16.sp, seasons count & total episodes, and genre in #94A3B8.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SeriesRowCard(
     series: TvSeries,
@@ -2751,6 +3004,7 @@ fun SeriesRowCard(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val revision = WatchlistManager.watchlistRevision
     val currentStatus = WatchlistManager.getStatus(series.id, series.title)
     var showBottomSheet by remember { mutableStateOf(false) }
@@ -2808,10 +3062,14 @@ fun SeriesRowCard(
             .height(120.dp)
             .appleTvPressable(interactionSource, pressedScale = 0.96f)
             .clip(RoundedCornerShape(12.dp))
-            .clickable(
+            .combinedClickable(
                 interactionSource = interactionSource,
                 indication = ripple(bounded = true),
-                onClick = onClick
+                onClick = onClick,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    showBottomSheet = true
+                }
             ),
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceDefault),
@@ -3004,6 +3262,7 @@ fun SeriesRowCard(
                     backdropUrl = series.backdropUrl ?: "",
                     genre = series.genre
                 )
+                com.clotube.app.data.DriveWatchlistSync.getInstance(context).enqueuePush()
             },
             onDismiss = { showBottomSheet = false }
         )
@@ -3405,8 +3664,18 @@ fun HomeScreen(
     val movies by viewModel.moviesList.collectAsState()
     val series by viewModel.seriesList.collectAsState()
     val heroState by viewModel.heroSlotState.collectAsState()
+    val cwShelfItems by viewModel.continueWatchingShelfState.collectAsState()
 
     var selectedMovieLanguage by remember { mutableStateOf("All") }
+    val secContext = LocalContext.current
+    val secGroupMoviesByLanguage by remember(secContext) {
+        AppSettingsPreferences.groupMoviesByLanguageFlow(secContext)
+    }.collectAsState(initial = true)
+    LaunchedEffect(secGroupMoviesByLanguage) {
+        if (!secGroupMoviesByLanguage && selectedMovieLanguage != "All") {
+            selectedMovieLanguage = "All"
+        }
+    }
     val displayMovies = remember(movies) {
         val seenIds = HashSet<String>()
         movies.filter { movie ->
@@ -3429,7 +3698,19 @@ fun HomeScreen(
         }
     }
 
+    val secondNavScope = androidx.compose.runtime.rememberCoroutineScope()
     val isHomeVisible = currentNavTab == HomeNavigationTab.HOME
+    val isSecondWatchlistVisible = currentNavTab == HomeNavigationTab.WATCHLIST
+    var hasOpenedSecondWatchlist by rememberSaveable { mutableStateOf(isSecondWatchlistVisible) }
+    if (isSecondWatchlistVisible && !hasOpenedSecondWatchlist) {
+        hasOpenedSecondWatchlist = true
+    }
+    LaunchedEffect(movies.isNotEmpty() || series.isNotEmpty()) {
+        if ((movies.isNotEmpty() || series.isNotEmpty()) && !hasOpenedSecondWatchlist) {
+            delay(350L)
+            hasOpenedSecondWatchlist = true
+        }
+    }
 
     Box(
         modifier = modifier
@@ -3440,10 +3721,29 @@ fun HomeScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .zIndex(if (isHomeVisible) 1f else 0f)
                 .graphicsLayer {
                     alpha = if (isHomeVisible) 1f else 0f
                 }
-                .then(if (!isHomeVisible) Modifier.zIndex(-1f) else Modifier.zIndex(0f))
+                .then(
+                    if (isHomeVisible) {
+                        Modifier.pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent(PointerEventPass.Final)
+                                }
+                            }
+                        }
+                    } else {
+                        Modifier.pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                }
+                            }
+                        }
+                    }
+                )
         ) {
             // ========================================================
             // 1. TOP APP BAR (Branding on Left, Account Avatar on Right)
@@ -3592,88 +3892,119 @@ fun HomeScreen(
                 ) { currentFilter ->
                     when (currentFilter) {
                     HomeCatalogFilter.ALL -> {
-                        // Home Overview: Continue Watching + Horizontal Carousels
+                        fun openSecondHomeCwItem(item: ContinueWatchingDisplayData) {
+                            val safeCwId = item.mediaId.trim()
+                            android.util.Log.i("ClotubePlayer", "--> Home ContinueWatching clicked: isSeries=${item.isSeries}, seriesId=${item.seriesId}, mediaId=${item.mediaId}")
+                            if (item.isSeries || !item.seriesId.isNullOrBlank()) {
+                                val ep = series.flatMap { it.seasons }.flatMap { it.episodes }.find { it.id == safeCwId }
+                                if (ep != null) {
+                                    onContinueWatchingClick(ep)
+                                } else {
+                                    val candidateSeriesId = item.seriesId?.trim()?.ifBlank { null }
+                                    val sId = if (candidateSeriesId != null && (series.isEmpty() || series.any { it.id == candidateSeriesId })) {
+                                        candidateSeriesId
+                                    } else {
+                                        series.firstOrNull { s -> s.seasons.any { season -> season.episodes.any { e -> e.id == safeCwId } } }?.id ?: candidateSeriesId
+                                    }
+                                    val matchedSeries = series.find { it.id == sId }
+                                    if (matchedSeries != null) onSeriesClick(matchedSeries)
+                                }
+                            } else if (safeCwId.isNotBlank()) {
+                                val matched = movies.find { it.id == safeCwId }
+                                if (matched != null) {
+                                    onMovieClick(matched)
+                                } else {
+                                    val videoItem = viewModel.getMovieById(safeCwId)
+                                    if (videoItem != null) {
+                                        onMovieClick(
+                                            com.clotube.app.model.Movie(
+                                                id = videoItem.id,
+                                                title = videoItem.title.ifBlank { videoItem.displayTitle },
+                                                durationMs = videoItem.durationMs,
+                                                thumbnailUrl = videoItem.thumbnailUrl
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Home Overview: Hero Carousel + Continue Watching Shelf + Horizontal Carousels
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 110.dp)
                         ) {
                             item(key = "home_hero_billboard") {
-                                when (val state = heroState) {
-                                    is HeroSlotState.Resolving -> {
-                                        ShimmerHeroBillboard()
-                                    }
-                                    is HeroSlotState.ContinueWatching -> {
-                                        val item = state.item
-                                        val safeCwId = item.mediaId.trim()
-                                        ContinueWatchingCard(
-                                            data = item,
-                                            onResumeClick = {
-                                                android.util.Log.i("ClotubePlayer", "--> Home ContinueWatching clicked: isSeries=${item.isSeries}, seriesId=${item.seriesId}, mediaId=${item.mediaId}")
-                                                if (item.isSeries || !item.seriesId.isNullOrBlank()) {
-                                                    val ep = series.flatMap { it.seasons }.flatMap { it.episodes }.find { it.id == safeCwId }
-                                                    if (ep != null) {
-                                                        onContinueWatchingClick(ep)
-                                                    } else {
-                                                        val candidateSeriesId = item.seriesId?.trim()?.ifBlank { null }
-                                                        val sId = if (candidateSeriesId != null && (series.isEmpty() || series.any { it.id == candidateSeriesId })) {
-                                                            candidateSeriesId
-                                                        } else {
-                                                            series.firstOrNull { s -> s.seasons.any { season -> season.episodes.any { e -> e.id == safeCwId } } }?.id ?: candidateSeriesId
-                                                        }
-                                                        val matchedSeries = series.find { it.id == sId }
-                                                        if (matchedSeries != null) onSeriesClick(matchedSeries)
-                                                    }
-                                                } else if (safeCwId.isNotBlank()) {
-                                                    val matched = movies.find { it.id == safeCwId }
-                                                    if (matched != null) {
-                                                        onMovieClick(matched)
-                                                    } else {
-                                                        val videoItem = viewModel.getMovieById(safeCwId)
-                                                        if (videoItem != null) {
-                                                            onMovieClick(
-                                                                com.clotube.app.model.Movie(
-                                                                    id = videoItem.id,
-                                                                    title = videoItem.title.ifBlank { videoItem.displayTitle },
-                                                                    durationMs = videoItem.durationMs,
-                                                                    thumbnailUrl = videoItem.thumbnailUrl
-                                                                )
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        )
-                                    }
-                                    is HeroSlotState.FeaturedFallback -> {
-                                        FeaturedHeroBanner(
-                                            movie = state.movie,
-                                            onWatchMovie = { onMovieClick(state.movie) },
-                                            onInspect = { onMovieClick(state.movie) }
-                                        )
-                                    }
+                                HeroCarouselSection(
+                                    heroState = heroState,
+                                    movies = displayMovies,
+                                    series = series,
+                                    onResumeContinueWatching = { openSecondHomeCwItem(it) },
+                                    onDismissContinueWatching = { viewModel.dismissContinueWatchingItem(it) },
+                                    onWatchFeaturedMovie = { onMovieClick(it) },
+                                    onOpenFeaturedSeries = { onSeriesClick(it) }
+                                )
+                            }
+
+                            if (cwShelfItems.isNotEmpty()) {
+                                item(key = "home_continue_watching_shelf") {
+                                    ContinueWatchingShelf(
+                                        items = cwShelfItems,
+                                        onItemClick = { openSecondHomeCwItem(it) },
+                                        onDismissItem = { viewModel.dismissContinueWatchingItem(it) }
+                                    )
                                 }
                             }
 
                             // Movies Preview Carousel
                             if (movies.isNotEmpty()) {
-                                item(key = "home_movies_preview") {
-                                    SectionHeader(
-                                        title = "Movies",
-                                        onSeeAllClick = {
-                                            selectedMovieLanguage = "All"
-                                            selectedFilter = HomeCatalogFilter.MOVIES
+                                if (secGroupMoviesByLanguage && orderedLanguages.size > 1) {
+                                    orderedLanguages.forEach { languageSection ->
+                                        val sectionMovies = moviesByLanguage[languageSection].orEmpty()
+                                        if (sectionMovies.isNotEmpty()) {
+                                            item(key = "sec_home_movies_section_$languageSection") {
+                                                SectionHeader(
+                                                    title = languageSection,
+                                                    onSeeAllClick = {
+                                                        selectedMovieLanguage = languageSection
+                                                        selectedFilter = HomeCatalogFilter.MOVIES
+                                                    }
+                                                )
+                                                LazyRow(
+                                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                                ) {
+                                                    items(sectionMovies, key = { "sec_${languageSection}_${it.id}" }) { movie ->
+                                                        MovieOverlayCard(
+                                                            movie = movie,
+                                                            onClick = { onMovieClick(movie) },
+                                                            modifier = Modifier.width(220.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
-                                    )
-                                    LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        items(displayMovies, key = { it.id }) { movie ->
-                                            MovieOverlayCard(
-                                                movie = movie,
-                                                onClick = { onMovieClick(movie) },
-                                                modifier = Modifier.width(220.dp)
-                                            )
+                                    }
+                                } else {
+                                    item(key = "home_movies_preview") {
+                                        SectionHeader(
+                                            title = "Movies",
+                                            onSeeAllClick = {
+                                                selectedMovieLanguage = "All"
+                                                selectedFilter = HomeCatalogFilter.MOVIES
+                                            }
+                                        )
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            items(displayMovies, key = { it.id }) { movie ->
+                                                MovieOverlayCard(
+                                                    movie = movie,
+                                                    onClick = { onMovieClick(movie) },
+                                                    modifier = Modifier.width(220.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -3708,7 +4039,7 @@ fun HomeScreen(
                             CatalogEmptyView("No movies available in your Drive folder")
                         } else {
                             Column(modifier = Modifier.fillMaxSize()) {
-                                if (orderedLanguages.size > 1) {
+                                if (secGroupMoviesByLanguage && orderedLanguages.size > 1) {
                                     LazyRow(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -3760,7 +4091,7 @@ fun HomeScreen(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
-                                    if (selectedMovieLanguage == "All" && orderedLanguages.size > 1) {
+                                    if (secGroupMoviesByLanguage && selectedMovieLanguage == "All" && orderedLanguages.size > 1) {
                                         orderedLanguages.forEach { languageSection ->
                                             val sectionMovies = moviesByLanguage[languageSection].orEmpty()
                                             if (sectionMovies.isNotEmpty()) {
@@ -3801,7 +4132,7 @@ fun HomeScreen(
                                             }
                                         }
                                     } else {
-                                        val targetMovies = if (selectedMovieLanguage != "All") {
+                                        val targetMovies = if (secGroupMoviesByLanguage && selectedMovieLanguage != "All") {
                                             moviesByLanguage[selectedMovieLanguage].orEmpty()
                                         } else {
                                             displayMovies
@@ -3845,32 +4176,90 @@ fun HomeScreen(
         }
 
         if (currentNavTab == HomeNavigationTab.SEARCH) {
-            SearchScreen(
-                viewModel = viewModel,
-                moviesList = movies,
-                seriesList = series,
-                onMovieSelected = onMovieClick,
-                onSeriesSelected = onSeriesClick,
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(bottom = 70.dp)
-            )
-        } else if (currentNavTab == HomeNavigationTab.WATCHLIST) {
-            WatchlistScreen(
-                moviesList = movies,
-                seriesList = series,
-                onMovieSelected = { entry ->
-                    val matched = movies.find { it.id == entry.id }
+                    .zIndex(1f)
+                    .background(CanvasDeep)
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Final)
+                            }
+                        }
+                    }
+            ) {
+                DiscoverScreen(
+                    viewModel = viewModel,
+                    onPlayMovie = { fileId ->
+                        val matched = movies.find { it.id == fileId }
+                        if (matched != null) onMovieClick(matched)
+                    },
+                    onNavigateToSeriesDetail = { seriesId ->
+                        val matched = series.find { it.id == seriesId }
+                        if (matched != null) onSeriesClick(matched)
+                    },
+                    onOpenViewAll = { _, _, _ -> },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 70.dp)
+                )
+            }
+        }
+        if (hasOpenedSecondWatchlist) {
+            val handleSecondWatchlistMovie = remember(viewModel, onMovieClick) {
+                { entry: WatchlistEntry ->
+                    val matched = viewModel.moviesList.value.find { it.id == entry.id }
                     if (matched != null) onMovieClick(matched)
-                },
-                onSeriesSelected = { entry ->
-                    val matched = series.find { it.id == entry.id }
+                }
+            }
+            val handleSecondWatchlistSeries = remember(viewModel, onSeriesClick) {
+                { entry: WatchlistEntry ->
+                    val matched = viewModel.seriesList.value.find { it.id == entry.id }
                     if (matched != null) onSeriesClick(matched)
-                },
+                }
+            }
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(bottom = 70.dp)
-            )
+                    .zIndex(if (isSecondWatchlistVisible) 1f else 0f)
+                    .graphicsLayer { alpha = if (isSecondWatchlistVisible) 1f else 0f }
+                    .then(
+                        if (isSecondWatchlistVisible) {
+                            Modifier.pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(PointerEventPass.Final)
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
+            ) {
+                WatchlistTabHost(
+                    viewModel = viewModel,
+                    onPlayMovieEntry = handleSecondWatchlistMovie,
+                    onOpenSeriesEntry = handleSecondWatchlistSeries,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 70.dp)
+                )
+                if (!isSecondWatchlistVisible) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                    )
+                }
+            }
         }
 
         // ========================================================
@@ -3878,8 +4267,895 @@ fun HomeScreen(
         // ========================================================
         ClassyBottomBar(
             selectedTab = currentNavTab,
-            onTabSelected = { currentNavTab = it },
+            onTabSelected = { tab ->
+                currentNavTab = tab
+            },
             modifier = Modifier.align(Alignment.BottomCenter)
         )
+    }
+}
+
+/**
+ * Isolated Watchlist host reading only catalog/watchlist/sequence flows so unrelated Home
+ * [VideoUiState] emissions (Hero carousel ticks, playback progress, token refreshes) never
+ * recompose [WatchlistScreen] during scrolling.
+ */
+@Composable
+private fun WatchlistTabHost(
+    viewModel: VideoViewModel,
+    onPlayMovieEntry: (WatchlistEntry) -> Unit,
+    onOpenSeriesEntry: (WatchlistEntry) -> Unit,
+    onOpenTitleDetail: ((
+        title: String,
+        mediaType: WatchlistMediaType,
+        imdbId: String,
+        tmdbId: Int?,
+        year: String,
+        posterUrl: String,
+        backdropUrl: String,
+        driveMovieId: String,
+        driveSeriesId: String
+    ) -> Unit)? = null,
+    highlightedEntryId: String? = null,
+    onHighlightConsumed: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val moviesList by viewModel.moviesList.collectAsState()
+    val seriesList by viewModel.seriesList.collectAsState()
+
+    WatchlistScreen(
+        moviesList = moviesList,
+        seriesList = seriesList,
+        viewModel = viewModel,
+        onMovieSelected = onPlayMovieEntry,
+        onSeriesSelected = onOpenSeriesEntry,
+        onOpenTitleDetail = onOpenTitleDetail,
+        highlightedEntryId = highlightedEntryId,
+        onHighlightConsumed = onHighlightConsumed,
+        modifier = modifier
+    )
+}
+
+private sealed interface HomeHeroSlide {
+    val stableKey: String
+
+    data class ContinueWatchingSlide(val item: ContinueWatchingDisplayData) : HomeHeroSlide {
+        override val stableKey: String = "cw_${item.mediaId}"
+    }
+
+    data class FeaturedMovieSlide(val movie: Movie) : HomeHeroSlide {
+        override val stableKey: String = "movie_${movie.id}"
+    }
+
+    data class FeaturedSeriesSlide(val series: TvSeries) : HomeHeroSlide {
+        override val stableKey: String = "series_${series.id}"
+    }
+}
+
+private fun buildHeroSlides(
+    heroState: HeroSlotState,
+    movies: List<Movie>,
+    series: List<TvSeries>
+): List<HomeHeroSlide> {
+    if (heroState is HeroSlotState.Resolving && movies.isEmpty() && series.isEmpty()) {
+        return emptyList()
+    }
+
+    val slides = ArrayList<HomeHeroSlide>(5)
+    val seenIds = HashSet<String>()
+    val seenNormTitles = HashSet<String>()
+
+    fun markSeen(id: String?, title: String?) {
+        id?.trim()?.takeIf { it.isNotBlank() }?.let { seenIds.add(it) }
+        val norm = title?.let { WatchlistManager.normalizeTitle(it) }.orEmpty()
+        if (norm.isNotBlank()) seenNormTitles.add(norm)
+    }
+
+    fun isAlreadySeen(id: String?, title: String?): Boolean {
+        val cleanId = id?.trim().orEmpty()
+        if (cleanId.isNotBlank() && cleanId in seenIds) return true
+        val norm = title?.let { WatchlistManager.normalizeTitle(it) }.orEmpty()
+        return norm.isNotBlank() && norm in seenNormTitles
+    }
+
+    when (heroState) {
+        is HeroSlotState.ContinueWatching -> {
+            val cw = heroState.item
+            slides.add(HomeHeroSlide.ContinueWatchingSlide(cw))
+            markSeen(cw.mediaId, cw.displayHeader.ifBlank { cw.seriesTitle })
+            markSeen(cw.seriesId, cw.seriesTitle)
+        }
+        is HeroSlotState.FeaturedFallback -> {
+            val m = heroState.movie
+            slides.add(HomeHeroSlide.FeaturedMovieSlide(m))
+            markSeen(m.id, m.title)
+        }
+        is HeroSlotState.Resolving -> Unit
+    }
+
+    // Prioritize catalog items that already have valid non-Drive official artwork
+    val rankedMovies = movies.sortedByDescending {
+        val url = it.thumbnailUrl?.trim().orEmpty()
+        url.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(url)
+    }
+    val rankedSeries = series.sortedByDescending {
+        val url = (it.backdropUrl ?: it.posterUrl ?: it.thumbnailUrl).trim()
+        url.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(url)
+    }
+
+    var mIdx = 0
+    var sIdx = 0
+    var addedFeatured = 0
+    val maxAdditionalFeatured = 4
+
+    while (addedFeatured < maxAdditionalFeatured && (mIdx < rankedMovies.size || sIdx < rankedSeries.size)) {
+        if (mIdx < rankedMovies.size) {
+            val movie = rankedMovies[mIdx++]
+            if (movie.id.isNotBlank() && !isAlreadySeen(movie.id, movie.title)) {
+                slides.add(HomeHeroSlide.FeaturedMovieSlide(movie))
+                markSeen(movie.id, movie.title)
+                addedFeatured++
+                if (addedFeatured >= maxAdditionalFeatured) break
+            }
+        }
+        if (sIdx < rankedSeries.size) {
+            val show = rankedSeries[sIdx++]
+            if (show.id.isNotBlank() && !isAlreadySeen(show.id, show.title)) {
+                slides.add(HomeHeroSlide.FeaturedSeriesSlide(show))
+                markSeen(show.id, show.title)
+                addedFeatured++
+            }
+        }
+    }
+
+    return slides
+}
+
+@Composable
+private fun HeroCarouselSection(
+    heroState: HeroSlotState,
+    movies: List<Movie>,
+    series: List<TvSeries>,
+    onResumeContinueWatching: (ContinueWatchingDisplayData) -> Unit,
+    onDismissContinueWatching: (ContinueWatchingDisplayData) -> Unit,
+    onWatchFeaturedMovie: (Movie) -> Unit,
+    onOpenFeaturedSeries: (TvSeries) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (heroState is HeroSlotState.Resolving && movies.isEmpty() && series.isEmpty()) {
+        ShimmerHeroBillboard()
+        return
+    }
+
+    val slides = remember(heroState, movies, series) {
+        buildHeroSlides(heroState, movies, series)
+    }
+
+    if (slides.isEmpty()) {
+        ShimmerHeroBillboard()
+        return
+    }
+
+    val pagerState = rememberPagerState(pageCount = { slides.size })
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isResumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val isPaused = pagerState.isScrollInProgress || !isResumed
+    LaunchedEffect(pagerState.pageCount, isPaused) {
+        if (pagerState.pageCount > 1 && !isPaused) {
+            while (true) {
+                delay(6500L)
+                val nextPage = (pagerState.currentPage + 1) % pagerState.pageCount
+                pagerState.animateScrollToPage(nextPage)
+            }
+        }
+    }
+
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            key = { idx -> slides[idx].stableKey },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(224.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .border(BorderStroke(1.dp, SurfaceBorder), RoundedCornerShape(16.dp))
+                .background(SurfaceDefault)
+        ) { pageIdx ->
+            when (val slide = slides[pageIdx]) {
+                is HomeHeroSlide.ContinueWatchingSlide -> {
+                    val cw = slide.item
+                    val safeArt = cw.displayThumbnailUrl.trim()
+                        .takeIf { it.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(it) }
+                        .orEmpty()
+                    val title = cw.displayHeader.ifBlank { cw.seriesTitle }.ifBlank { cw.displayTitle }
+                    val remainingMs = (cw.durationMs - cw.currentPositionMs).coerceAtLeast(0L)
+                    val remMins = (remainingMs / 60000L).toInt()
+                    val remText = if (remMins > 0) {
+                        "${remMins}m left"
+                    } else {
+                        "${(cw.progressFraction * 100).toInt()}% watched"
+                    }
+                    val subtitleText = if (cw.isSeries) {
+                        val epTitle = cw.episodeTitle.ifBlank { cw.displayTitle }
+                        if (epTitle.isNotBlank()) "$epTitle • $remText" else remText
+                    } else {
+                        remText
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable { onResumeContinueWatching(cw) }
+                    ) {
+                        if (safeArt.isNotBlank()) {
+                            AsyncImage(
+                                model = buildAntiPoisonImageRequest(
+                                    context = context,
+                                    url = safeArt,
+                                    mediaId = cw.mediaId,
+                                    canonicalPrefix = "cw_hero"
+                                ),
+                                contentDescription = title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color(0xFF1A2233), Color(0xFF0B0F17))
+                                        )
+                                    )
+                            )
+                        }
+
+                        // Vertical & horizontal scrims
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0.0f to Color(0x2608090D),
+                                        0.45f to Color(0x6608090D),
+                                        1.0f to Color(0xF508090D)
+                                    )
+                                )
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.horizontalGradient(
+                                        0.0f to Color(0xCC08090D),
+                                        0.65f to Color.Transparent
+                                    )
+                                )
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.Start,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = Color(0xCC0E1A2B),
+                                        border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f))
+                                    ) {
+                                        Text(
+                                            text = "CONTINUE WATCHING",
+                                            color = AccentBlue,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.5.sp,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+
+                                    if (cw.isSeries && cw.seasonNumber > 0 && cw.episodeNumber > 0) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = Color(0xB310131B),
+                                            border = BorderStroke(0.5.dp, SurfaceBorder)
+                                        ) {
+                                            Text(
+                                                text = "S%02d:E%02d".format(cw.seasonNumber, cw.episodeNumber),
+                                                color = TextPrimary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = title,
+                                    color = TextPrimary,
+                                    fontSize = 19.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = subtitleText,
+                                    color = TextSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Button(
+                                    onClick = { onResumeContinueWatching(cw) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                                    shape = PillShape,
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Resume",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                        }
+
+                        if (cw.progressFraction > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .align(Alignment.BottomCenter)
+                                    .background(Color(0x26FFFFFF))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(cw.progressFraction.coerceIn(0.02f, 1f))
+                                        .fillMaxHeight()
+                                        .background(AccentBlue)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is HomeHeroSlide.FeaturedMovieSlide -> {
+                    val movie = slide.movie
+                    val safeArt = movie.thumbnailUrl?.trim()
+                        ?.takeIf { it.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(it) }
+                        .orEmpty()
+                    val title = movie.title.ifBlank { "Featured Movie" }
+                    val year = extractYearFromTitle(title)
+                    val subtitle = listOfNotNull(
+                        year,
+                        movie.genre.takeIf { it.isNotBlank() }
+                    ).joinToString(" • ").ifBlank { "Featured in Drive" }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable { onWatchFeaturedMovie(movie) }
+                    ) {
+                        if (safeArt.isNotBlank()) {
+                            AsyncImage(
+                                model = buildAntiPoisonImageRequest(
+                                    context = context,
+                                    url = safeArt,
+                                    mediaId = movie.id,
+                                    canonicalPrefix = "movie_poster",
+                                    drivePrefix = "movie_drive"
+                                ),
+                                contentDescription = title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color(0xFF1A2233), Color(0xFF0B0F17))
+                                        )
+                                    )
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0.0f to Color(0x2608090D),
+                                        0.45f to Color(0x6608090D),
+                                        1.0f to Color(0xF508090D)
+                                    )
+                                )
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.horizontalGradient(
+                                        0.0f to Color(0xCC08090D),
+                                        0.65f to Color.Transparent
+                                    )
+                                )
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color(0xCC10131B),
+                                border = BorderStroke(0.5.dp, SurfaceBorder)
+                            ) {
+                                Text(
+                                    text = "FEATURED",
+                                    color = AccentPrimary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.6.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = title,
+                                    color = TextPrimary,
+                                    fontSize = 19.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = subtitle,
+                                    color = TextSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Button(
+                                    onClick = { onWatchFeaturedMovie(movie) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                                    shape = PillShape,
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Watch Now",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                is HomeHeroSlide.FeaturedSeriesSlide -> {
+                    val show = slide.series
+                    val rawArt = (show.backdropUrl ?: show.posterUrl ?: show.thumbnailUrl).trim()
+                    val safeArt = rawArt.takeIf { it.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(it) }.orEmpty()
+                    val title = show.title.ifBlank { "Featured Series" }
+                    val epLabel = if (show.totalEpisodes > 0) "${show.totalEpisodes} Episodes" else "Series"
+                    val subtitle = listOfNotNull(
+                        epLabel,
+                        show.genre.takeIf { it.isNotBlank() }
+                    ).joinToString(" • ")
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable { onOpenFeaturedSeries(show) }
+                    ) {
+                        if (safeArt.isNotBlank()) {
+                            AsyncImage(
+                                model = buildAntiPoisonImageRequest(
+                                    context = context,
+                                    url = safeArt,
+                                    mediaId = show.id,
+                                    canonicalPrefix = "series_poster"
+                                ),
+                                contentDescription = title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color(0xFF1A2233), Color(0xFF0B0F17))
+                                        )
+                                    )
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0.0f to Color(0x2608090D),
+                                        0.45f to Color(0x6608090D),
+                                        1.0f to Color(0xF508090D)
+                                    )
+                                )
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.horizontalGradient(
+                                        0.0f to Color(0xCC08090D),
+                                        0.65f to Color.Transparent
+                                    )
+                                )
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color(0xCC10131B),
+                                border = BorderStroke(0.5.dp, SurfaceBorder)
+                            ) {
+                                Text(
+                                    text = "FEATURED",
+                                    color = AccentPrimary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.6.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = title,
+                                    color = TextPrimary,
+                                    fontSize = 19.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = subtitle,
+                                    color = TextSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Button(
+                                    onClick = { onOpenFeaturedSeries(show) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                                    shape = PillShape,
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Tv,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "View Series",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (pagerState.pageCount > 1) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 14.dp, bottom = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                repeat(pagerState.pageCount) { index ->
+                    val isSelected = pagerState.currentPage == index
+                    Box(
+                        modifier = Modifier
+                            .width(if (isSelected) 16.dp else 6.dp)
+                            .height(6.dp)
+                            .clip(CircleShape)
+                            .background(if (isSelected) AccentBlue else Color.White.copy(alpha = 0.28f))
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContinueWatchingShelf(
+    items: List<ContinueWatchingDisplayData>,
+    onItemClick: (ContinueWatchingDisplayData) -> Unit,
+    onDismissItem: (ContinueWatchingDisplayData) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (items.isEmpty()) return
+
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Continue Watching",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary
+            )
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = SurfaceElevated,
+                border = BorderStroke(0.5.dp, SurfaceBorder)
+            ) {
+                Text(
+                    text = items.size.toString(),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = AccentBlue,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            items(items, key = { it.mediaId }) { item ->
+                val safeArt = item.displayThumbnailUrl.trim()
+                    .takeIf { it.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(it) }
+                    .orEmpty()
+                val title = item.displayHeader.ifBlank { item.seriesTitle }.ifBlank { item.displayTitle }
+                val remainingMs = (item.durationMs - item.currentPositionMs).coerceAtLeast(0L)
+                val remMins = (remainingMs / 60000L).toInt()
+                val subtitle = if (remMins > 0) {
+                    "${remMins}m remaining"
+                } else {
+                    item.episodeTitle.ifBlank { item.displayTitle }
+                }
+                val badgeText = when {
+                    item.isSeries && item.seasonNumber > 0 && item.episodeNumber > 0 ->
+                        "S%02d:E%02d".format(item.seasonNumber, item.episodeNumber)
+                    item.isSeries -> "Series"
+                    else -> "Movie"
+                }
+
+                Surface(
+                    onClick = { onItemClick(item) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = SurfaceDefault,
+                    border = BorderStroke(0.5.dp, SurfaceBorder),
+                    modifier = Modifier
+                        .width(220.dp)
+                        .aspectRatio(16f / 9f)
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        // Layer 1: Full-Bleed Artwork
+                        if (safeArt.isNotBlank()) {
+                            AsyncImage(
+                                model = buildAntiPoisonImageRequest(
+                                    context = context,
+                                    url = safeArt,
+                                    mediaId = item.mediaId,
+                                    canonicalPrefix = "cw_shelf",
+                                    widthPx = 440,
+                                    heightPx = 248
+                                ),
+                                contentDescription = title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color(0xFF1E2638), Color(0xFF0F1420))
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (item.isSeries) Icons.Rounded.Tv else Icons.Rounded.Movie,
+                                    contentDescription = null,
+                                    tint = TextTertiary,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+                        }
+
+                        // Layer 2: Bottom Scrim Gradient (transparent top 40% -> dark bottom)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0.0f to Color.Transparent,
+                                        0.40f to Color.Transparent,
+                                        0.72f to Color(0xB308090D),
+                                        1.0f to Color(0xF208090D)
+                                    )
+                                )
+                        )
+
+                        // Layer 3: Top Badges & Shelf Dismiss X
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = Color(0x990E1118),
+                            border = BorderStroke(0.5.dp, SurfaceBorder),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp)
+                        ) {
+                            Text(
+                                text = badgeText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp)
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x880E1118))
+                                .border(BorderStroke(0.5.dp, SurfaceBorder), CircleShape)
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onDismissItem(item)
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Remove from Continue Watching",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+
+                        // Layer 4: Bottom-Aligned Title & Subtitle Overlay
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                        ) {
+                            Text(
+                                text = title,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = subtitle,
+                                fontSize = 11.sp,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        // Layer 5: Bottom Edge Progress Track
+                        if (item.progressFraction > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .align(Alignment.BottomCenter)
+                                    .background(Color(0x33FFFFFF))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(item.progressFraction.coerceIn(0.03f, 1f))
+                                        .fillMaxHeight()
+                                        .background(AccentBlue)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

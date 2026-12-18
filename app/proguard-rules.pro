@@ -3,6 +3,7 @@
 # ==============================================================================
 
 # 1. Preserve All Clotube Classes, @Keep Targets, Compose Player Lambdas & Domain Models
+-keep class androidx.annotation.Keep
 -keep @androidx.annotation.Keep class * { *; }
 -keepclassmembers class * {
     @androidx.annotation.Keep *;
@@ -11,6 +12,21 @@
 -keep class com.clotube.app.** { *; }
 -keep interface com.clotube.app.** { *; }
 -keepclassmembers class com.clotube.app.** { *; }
+
+# Explicit Sprint 1-4 Data, Metadata, Diagnostics & Updater Keep Rules
+-keep class com.clotube.app.model.** { *; }
+-keep class com.clotube.app.data.** { *; }
+-keep class com.clotube.app.data.SequenceManager** { *; }
+-keep class com.clotube.app.data.DriveSequenceSync** { *; }
+-keep class com.clotube.app.data.ContinueWatchingSnapshotStore** { *; }
+-keep class com.clotube.app.data.MetadataDiskCache** { *; }
+-keep class com.clotube.app.data.metadata.** { *; }
+-keepclassmembers class com.clotube.app.data.metadata.** { *; }
+-keep class com.clotube.app.diagnostics.** { *; }
+-keep class com.clotube.app.update.** { *; }
+-keep class com.clotube.app.media.** { *; }
+-keep class com.clotube.app.viewmodel.** { *; }
+-keep class com.clotube.app.sync.** { *; }
 
 # 2. Kotlin Metadata, Gson & JSON Reflection Protection
 -keepattributes Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations, *Annotation*
@@ -22,16 +38,14 @@
 -keep class com.google.gson.reflect.TypeToken { *; }
 -keep class * extends com.google.gson.reflect.TypeToken
 
-# 3. LibVLC Native JNI & Media Playback Engine
--keep class org.videolan.** { *; }
--keep interface org.videolan.** { *; }
--keepclassmembers class org.videolan.** { *; }
--dontwarn org.videolan.**
+# 3. Media3 (ExoPlayer) & NextLib (FFmpeg / libass / dav1d)
+-keep class androidx.media3.** { *; }
+-dontwarn androidx.media3.**
+-keep class io.github.anilbeesetti.nextlib.** { *; }
+-keep interface io.github.anilbeesetti.nextlib.** { *; }
+-dontwarn io.github.anilbeesetti.nextlib.**
 -keepclasseswithmembernames class * {
     native <methods>;
-}
--keepclassmembers class * {
-    void onEvent(org.videolan.libvlc.MediaPlayer$Event);
 }
 
 # 4. Google Drive REST API, Play Services Auth & Credentials

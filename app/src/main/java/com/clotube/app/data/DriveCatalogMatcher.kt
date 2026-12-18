@@ -1,15 +1,80 @@
 package com.clotube.app.data
 
+import com.clotube.app.model.Episode
 import com.clotube.app.model.Movie
 import com.clotube.app.model.TvSeries
+
+/**
+ * Parsed episode search query (e.g., `"Breaking Bad S01E08"`, `"1x08"`, `"season 1 episode 8"`).
+ */
+data class ParsedEpisodeQuery(
+    val seriesHint: String,
+    val seasonNumber: Int,
+    val episodeNumber: Int
+)
 
 /**
  * Intelligent 4-Tier Drive Catalog Matching Engine.
  * Resolves movies and TV series across local Google Drive library items and global online
  * catalog metadata (TMDB, Cinemeta, IMDb) using exact ID, normalized multi-candidate,
- * token overlap, and bounded Levenshtein fuzzy matching.
+ * token overlap, and bounded Levenshtein fuzzy matching, plus episode-code and cached-cast queries.
  */
 object DriveCatalogMatcher {
+
+    private val EPISODE_CODE_S_E_REGEX = Regex("""(?i)\bS(\d{1,2})[\s._-]*E(\d{1,3})\b""")
+    private val EPISODE_CODE_X_REGEX = Regex("""(?i)\b(\d{1,2})x(\d{1,3})\b""")
+    private val EPISODE_CODE_WORDS_REGEX = Regex("""(?i)\bseason\s*(\d{1,2})\s*episode\s*(\d{1,3})\b""")
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+
+    /**
+     * Parses episode codes (`S01E08`, `1x08`, `season 1 episode 8`) out of [rawQuery],
+     * returning null if no episode pattern is present.
+     */
+    fun parseEpisodeQuery(rawQuery: String): ParsedEpisodeQuery? {
+        if (rawQuery.isBlank()) return null
+        val match = EPISODE_CODE_S_E_REGEX.find(rawQuery)
+            ?: EPISODE_CODE_X_REGEX.find(rawQuery)
+            ?: EPISODE_CODE_WORDS_REGEX.find(rawQuery)
+            ?: return null
+
+        val season = match.groupValues.getOrNull(1)?.toIntOrNull() ?: return null
+        val episode = match.groupValues.getOrNull(2)?.toIntOrNull() ?: return null
+        if (season <= 0 || episode <= 0) return null
+
+        val seriesHint = rawQuery.replaceRange(match.range, " ")
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
+
+        return ParsedEpisodeQuery(
+            seriesHint = seriesHint,
+            seasonNumber = season,
+            episodeNumber = episode
+        )
+    }
+
+    /**
+     * Finds an [Episode] matching [seasonNumber] and [episodeNumber] inside [series].
+     */
+    fun findMatchingEpisode(series: TvSeries, seasonNumber: Int, episodeNumber: Int): Episode? {
+        val targetSeason = series.seasons.firstOrNull { it.seasonNumber == seasonNumber }
+        targetSeason?.episodes?.firstOrNull { it.episodeNumber == episodeNumber }?.let { return it }
+
+        for (season in series.seasons) {
+            for (ep in season.episodes) {
+                val effectiveSeason = if (ep.seasonNumber > 0) ep.seasonNumber else season.seasonNumber
+                if (effectiveSeason == seasonNumber && ep.episodeNumber == episodeNumber) {
+                    return ep
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Shared title normalization delegating to [WatchlistManager.normalizeTitle]
+     * (leetspeak + word-boundary Roman numerals ii..vi -> 2..6 + noise stripping).
+     */
+    fun normalizeTitle(rawTitle: String): String = WatchlistManager.normalizeTitle(rawTitle)
 
     /**
      * Extracts normalized comparison candidates from a [Movie] (title, fileName, parentFolder).
@@ -157,8 +222,8 @@ object DriveCatalogMatcher {
         val cleanId = targetId.trim()
         val normTarget = WatchlistManager.normalizeTitle(targetTitle)
 
-        // Tier 1: Exact Drive fileId match
-        if (cleanId.isNotBlank() && !cleanId.startsWith("tmdb_") && !cleanId.startsWith("imdb_") && !cleanId.startsWith("ext_")) {
+        // Tier 1: Exact Drive fileId match (skip external/TMDB/IMDb/custom/UUID identifiers)
+        if (!WatchlistManager.isTemporaryExternalId(cleanId)) {
             val idMatch = driveMovies.firstOrNull {
                 it.id == cleanId ||
                 it.id == cleanId.removePrefix("drive_") ||
@@ -255,8 +320,8 @@ object DriveCatalogMatcher {
         val cleanId = targetId.trim()
         val normTarget = WatchlistManager.normalizeTitle(targetTitle)
 
-        // Tier 1: Exact Drive folder ID match
-        if (cleanId.isNotBlank() && !cleanId.startsWith("tmdb_") && !cleanId.startsWith("imdb_") && !cleanId.startsWith("ext_")) {
+        // Tier 1: Exact Drive folder ID match (skip external/TMDB/IMDb/custom/UUID identifiers)
+        if (!WatchlistManager.isTemporaryExternalId(cleanId)) {
             val idMatch = driveSeries.firstOrNull {
                 it.id == cleanId ||
                 it.id == cleanId.removePrefix("drive_") ||
@@ -331,10 +396,41 @@ object DriveCatalogMatcher {
     }
 
     /**
-     * Checks if a [Movie] matches a user's search query across raw text, normalized candidates,
-     * or token prefixes.
+     * Checks if cached cast/director names for any normalized candidate key match [rawQuery] or [normQuery].
      */
-    fun matchesSearchQuery(movie: Movie, cleanQuery: String): Boolean {
+    private fun matchesCachedCast(
+        candidates: List<String>,
+        rawQuery: String,
+        normQuery: String,
+        cachedCastByNormalizedTitle: Map<String, List<String>>
+    ): Boolean {
+        if (cachedCastByNormalizedTitle.isEmpty()) return false
+        for (cand in candidates) {
+            val castList = cachedCastByNormalizedTitle[cand] ?: continue
+            for (person in castList) {
+                if (person.isBlank()) continue
+                if (person.contains(rawQuery, ignoreCase = true)) return true
+                val normPerson = WatchlistManager.normalizeTitle(person)
+                if (normQuery.isNotBlank() && normPerson.isNotBlank()) {
+                    if (normPerson.contains(normQuery) || matchesTokenOrFuzzy(normQuery, normPerson)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Checks if a [Movie] matches a user's search query across raw text, normalized candidates,
+     * token prefixes, or optional cached cast metadata.
+     */
+    @JvmOverloads
+    fun matchesSearchQuery(
+        movie: Movie,
+        cleanQuery: String,
+        cachedCastByNormalizedTitle: Map<String, List<String>> = emptyMap()
+    ): Boolean {
         if (cleanQuery.isBlank()) return true
 
         val query = cleanQuery.trim()
@@ -349,9 +445,10 @@ object DriveCatalogMatcher {
             return true
         }
 
+        val candidates = extractMovieCandidates(movie)
+
         // Normalized candidates check
         if (normQuery.isNotBlank()) {
-            val candidates = extractMovieCandidates(movie)
             for (cand in candidates) {
                 if (cand.contains(normQuery) || normQuery.contains(cand)) {
                     return true
@@ -362,20 +459,52 @@ object DriveCatalogMatcher {
             }
         }
 
+        // Cached cast/director credit match
+        if (matchesCachedCast(candidates, query, normQuery, cachedCastByNormalizedTitle)) {
+            return true
+        }
+
         return false
     }
 
     /**
      * Checks if a [TvSeries] matches a user's search query across show title, seasons,
-     * episode titles, episode filenames, or token prefixes.
+     * episode titles, episode filenames, episode codes (`S01E08`, `1x08`, `season 1 episode 8`),
+     * cached cast metadata, or token prefixes.
      */
-    fun matchesSearchQuery(series: TvSeries, cleanQuery: String): Boolean {
+    @JvmOverloads
+    fun matchesSearchQuery(
+        series: TvSeries,
+        cleanQuery: String,
+        cachedCastByNormalizedTitle: Map<String, List<String>> = emptyMap()
+    ): Boolean {
         if (cleanQuery.isBlank()) return true
 
         val query = cleanQuery.trim()
         val normQuery = WatchlistManager.normalizeTitle(query)
+        val candidates = extractSeriesCandidates(series)
 
-        // Raw substring checks on show title and genre
+        // Episode code match (e.g., "Breaking Bad S01E08", "1x08", "season 1 episode 8")
+        val parsedEpisode = parseEpisodeQuery(query)
+        if (parsedEpisode != null) {
+            val foundEp = findMatchingEpisode(series, parsedEpisode.seasonNumber, parsedEpisode.episodeNumber)
+            if (foundEp != null) {
+                if (parsedEpisode.seriesHint.isBlank()) {
+                    return true
+                }
+                val hint = parsedEpisode.seriesHint
+                val normHint = WatchlistManager.normalizeTitle(hint)
+                val hintMatchesSeries = series.title.contains(hint, ignoreCase = true) ||
+                    (normHint.isNotBlank() && candidates.any { cand ->
+                        cand.contains(normHint) || normHint.contains(cand) || matchesTokenOrFuzzy(normHint, cand)
+                    })
+                if (hintMatchesSeries) {
+                    return true
+                }
+            }
+        }
+
+        // Raw substring checks on show title, genre, and synopsis
         if (series.title.contains(query, ignoreCase = true) ||
             series.genre.contains(query, ignoreCase = true) ||
             series.synopsis.contains(query, ignoreCase = true)
@@ -395,7 +524,6 @@ object DriveCatalogMatcher {
 
         // Normalized candidates check
         if (normQuery.isNotBlank()) {
-            val candidates = extractSeriesCandidates(series)
             for (cand in candidates) {
                 if (cand.contains(normQuery) || normQuery.contains(cand)) {
                     return true
@@ -404,6 +532,11 @@ object DriveCatalogMatcher {
                     return true
                 }
             }
+        }
+
+        // Cached cast/director credit match
+        if (matchesCachedCast(candidates, query, normQuery, cachedCastByNormalizedTitle)) {
+            return true
         }
 
         return false

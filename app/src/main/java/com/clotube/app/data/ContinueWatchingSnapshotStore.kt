@@ -10,20 +10,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
 /**
- * Single-record, profile-scoped local-first Continue Watching snapshot store.
+ * Multi-layer, profile-scoped local-first Continue Watching snapshot store.
  *
- * Persists only the latest known-good [ContinueWatchingDisplayData] (or an authoritative
- * confirmed-empty marker) to `files/profiles/<sanitized_email>/cw_hero_snapshot.json`
- * so cold startup can hydrate the Hero slot in 0-15ms before OAuth or Google Drive completes.
+ * - Layer 1 (`cw_hero_snapshot.json`): Single-record Hero snapshot for 0-15ms startup hydration.
+ * - Layer 2 (`cw_shelf_snapshot.json`): Multi-item Continue Watching shelf snapshot (up to 20 items).
  */
 object ContinueWatchingSnapshotStore {
 
     private const val TAG = "CwSnapshotStore"
     private const val SNAPSHOT_FILE_NAME = "cw_hero_snapshot.json"
+    private const val SHELF_SNAPSHOT_FILE_NAME = "cw_shelf_snapshot.json"
+    const val MAX_SHELF_SNAPSHOT_ITEMS = 20
 
     private val ioMutex = Mutex()
 
@@ -70,6 +72,230 @@ object ContinueWatchingSnapshotStore {
         val effectiveEmail = profileEmail?.takeIf { it.isNotBlank() } ?: resolveActiveProfileEmail(appCtx)
         val profileDir = ProfileManager.getProfileDir(appCtx, effectiveEmail)
         return File(profileDir, SNAPSHOT_FILE_NAME)
+    }
+
+    private suspend fun getShelfSnapshotFile(context: Context, profileEmail: String?): File {
+        val appCtx = context.applicationContext
+        val effectiveEmail = profileEmail?.takeIf { it.isNotBlank() } ?: resolveActiveProfileEmail(appCtx)
+        val profileDir = ProfileManager.getProfileDir(appCtx, effectiveEmail)
+        return File(profileDir, SHELF_SNAPSHOT_FILE_NAME)
+    }
+
+    private fun shelfCanonicalKey(isSeries: Boolean, seriesId: String?, mediaId: String): String {
+        val cleanSeriesId = seriesId?.trim().orEmpty()
+        return if (isSeries && cleanSeriesId.isNotBlank()) cleanSeriesId else mediaId.trim()
+    }
+
+    private fun sanitizeNonDriveUrl(url: String?): String {
+        val clean = url?.trim().orEmpty()
+        return if (clean.isBlank() || OnlineMetadataResolver.isDriveVideoFrameUrl(clean)) "" else clean
+    }
+
+    private fun RawSnapshotRecord.toDisplayData(): ContinueWatchingDisplayData = ContinueWatchingDisplayData(
+        mediaId = mediaId,
+        seriesId = seriesId,
+        isSeries = isSeries,
+        displayHeader = displayHeader,
+        displayTitle = displayTitle,
+        displayThumbnailUrl = canonicalArtworkUrl,
+        progressFraction = progressFraction,
+        currentPositionMs = currentPositionMs,
+        durationMs = durationMs,
+        seriesTitle = seriesTitle.ifBlank { displayHeader },
+        seasonNumber = seasonNumber,
+        episodeNumber = episodeNumber,
+        episodeTitle = episodeTitle.ifBlank { displayTitle }
+    )
+
+    private fun readShelfRecords(file: File): List<RawSnapshotRecord> {
+        if (!file.exists() || file.length() <= 0L) return emptyList()
+        return try {
+            val raw = file.readText(Charsets.UTF_8)
+            if (raw.isBlank()) return emptyList()
+            val array = JSONArray(raw)
+            val result = ArrayList<RawSnapshotRecord>(array.length())
+            val seenKeys = HashSet<String>()
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val mediaId = obj.optString("mediaId", "").trim()
+                if (mediaId.isBlank()) continue
+                val seriesId = obj.optString("seriesId", "").trim().ifBlank { null }
+                val isSeries = obj.optBoolean("isSeries", seriesId != null)
+                val progressFraction = obj.optDouble("progressFraction", 0.0).toFloat().coerceIn(0f, 1f)
+                if (progressFraction >= 0.95f) continue
+
+                val canonicalKey = shelfCanonicalKey(isSeries, seriesId, mediaId)
+                if (!seenKeys.add(canonicalKey)) continue
+
+                val displayHeader = obj.optString("displayHeader", "")
+                val displayTitle = obj.optString("displayTitle", "")
+                val seriesTitle = obj.optString("seriesTitle", displayHeader)
+                val seasonNumber = obj.optInt("seasonNumber", 0)
+                val episodeNumber = obj.optInt("episodeNumber", 0)
+                val episodeTitle = obj.optString("episodeTitle", displayTitle)
+                val canonicalArtworkUrl = sanitizeNonDriveUrl(obj.optString("canonicalArtworkUrl", ""))
+                val currentPositionMs = obj.optLong("currentPositionMs", 0L).coerceAtLeast(0L)
+                val durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L)
+                val updatedAt = WatchHistoryPayloadV2.normalizeTimestampMs(obj.optLong("updatedAt", 0L))
+
+                if (canonicalArtworkUrl.isNotBlank()) {
+                    MediaArtworkResolver.registerCanonicalArtwork(
+                        "cw_art_$canonicalKey",
+                        canonicalArtworkUrl,
+                        ArtworkProvenance.OFFICIAL_CATALOG
+                    )
+                }
+
+                result.add(
+                    RawSnapshotRecord(
+                        mediaId = mediaId,
+                        seriesId = seriesId,
+                        isSeries = isSeries,
+                        displayHeader = displayHeader,
+                        displayTitle = displayTitle,
+                        seriesTitle = seriesTitle,
+                        seasonNumber = seasonNumber,
+                        episodeNumber = episodeNumber,
+                        episodeTitle = episodeTitle,
+                        canonicalArtworkUrl = canonicalArtworkUrl,
+                        progressFraction = progressFraction,
+                        currentPositionMs = currentPositionMs,
+                        durationMs = durationMs,
+                        updatedAt = updatedAt,
+                        confirmedEmpty = false
+                    )
+                )
+                if (result.size >= MAX_SHELF_SNAPSHOT_ITEMS) break
+            }
+            result
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed reading Continue Watching shelf snapshot: ${e.message}")
+            emptyList()
+        }
+    }
+
+    private fun writeShelfRecordsAtomically(targetFile: File, records: List<RawSnapshotRecord>) {
+        val parentDir = targetFile.parentFile
+        if (parentDir != null && !parentDir.exists()) {
+            parentDir.mkdirs()
+        }
+
+        val array = JSONArray()
+        for (record in records.take(MAX_SHELF_SNAPSHOT_ITEMS)) {
+            array.put(
+                JSONObject().apply {
+                    put("mediaId", record.mediaId)
+                    put("seriesId", record.seriesId.orEmpty())
+                    put("isSeries", record.isSeries)
+                    put("displayHeader", record.displayHeader)
+                    put("displayTitle", record.displayTitle)
+                    put("seriesTitle", record.seriesTitle)
+                    put("seasonNumber", record.seasonNumber)
+                    put("episodeNumber", record.episodeNumber)
+                    put("episodeTitle", record.episodeTitle)
+                    put("canonicalArtworkUrl", sanitizeNonDriveUrl(record.canonicalArtworkUrl))
+                    put("progressFraction", record.progressFraction.toDouble())
+                    put("currentPositionMs", record.currentPositionMs)
+                    put("durationMs", record.durationMs)
+                    put("updatedAt", record.updatedAt)
+                }
+            )
+        }
+
+        val json = array.toString()
+        val tempFile = File(parentDir, "$SHELF_SNAPSHOT_FILE_NAME.tmp")
+        tempFile.writeText(json, Charsets.UTF_8)
+        if (!tempFile.renameTo(targetFile)) {
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                targetFile.writeText(json, Charsets.UTF_8)
+                tempFile.delete()
+            }
+        }
+    }
+
+    private fun resolveArtworkForShelfItem(
+        item: ContinueWatchingDisplayData,
+        priorByMediaId: Map<String, String>,
+        priorBySeriesId: Map<String, String>
+    ): String {
+        val cleanMediaId = item.mediaId.trim()
+        val cleanSeriesId = item.seriesId?.trim()?.ifBlank { null }
+        val canonicalKey = shelfCanonicalKey(item.isSeries, cleanSeriesId, cleanMediaId)
+
+        val incomingValid = sanitizeNonDriveUrl(item.displayThumbnailUrl)
+        val priorValid = sanitizeNonDriveUrl(
+            priorByMediaId[cleanMediaId] ?: cleanSeriesId?.let { priorBySeriesId[it] }
+        )
+
+        val moviePosterKey = if (!item.isSeries) {
+            val cleanTitle = MediaArtworkResolver.cleanSearchTitle(item.displayHeader.ifBlank { item.seriesTitle })
+            if (cleanTitle.isNotBlank()) "movie_poster_$cleanTitle" else ""
+        } else {
+            ""
+        }
+
+        val resolverMediaUrl = sanitizeNonDriveUrl(
+            MediaArtworkResolver.registerCanonicalArtwork("cw_art_$canonicalKey", incomingValid)
+        )
+        val resolverMovieUrl = if (moviePosterKey.isNotBlank()) {
+            sanitizeNonDriveUrl(MediaArtworkResolver.registerCanonicalArtwork(moviePosterKey, incomingValid))
+        } else {
+            ""
+        }
+
+        return incomingValid
+            .ifBlank { priorValid }
+            .ifBlank { resolverMediaUrl }
+            .ifBlank { resolverMovieUrl }
+            .also { winner ->
+                if (winner.isNotBlank()) {
+                    MediaArtworkResolver.registerCanonicalArtwork(
+                        "cw_art_$canonicalKey",
+                        winner,
+                        ArtworkProvenance.OFFICIAL_CATALOG
+                    )
+                }
+            }
+    }
+
+    private fun buildRawShelfRecord(
+        item: ContinueWatchingDisplayData,
+        updatedAt: Long,
+        priorByMediaId: Map<String, String>,
+        priorBySeriesId: Map<String, String>
+    ): RawSnapshotRecord {
+        val normalizedTs = WatchHistoryPayloadV2.normalizeTimestampMs(updatedAt)
+            .takeIf { it > 0L } ?: System.currentTimeMillis()
+        val safeHeader = item.displayHeader.ifBlank { item.seriesTitle }
+        val safeSeriesTitle = item.seriesTitle.ifBlank { safeHeader }
+        val safeEpisodeTitle = item.episodeTitle.ifBlank { item.displayTitle }
+        val safeFraction = if (item.durationMs > 0L) {
+            (item.currentPositionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            item.progressFraction.coerceIn(0f, 1f)
+        }
+        val sanitizedArt = resolveArtworkForShelfItem(item, priorByMediaId, priorBySeriesId)
+
+        return RawSnapshotRecord(
+            mediaId = item.mediaId.trim(),
+            seriesId = item.seriesId?.trim()?.ifBlank { null },
+            isSeries = item.isSeries,
+            displayHeader = safeHeader,
+            displayTitle = item.displayTitle,
+            seriesTitle = safeSeriesTitle,
+            seasonNumber = item.seasonNumber,
+            episodeNumber = item.episodeNumber,
+            episodeTitle = safeEpisodeTitle,
+            canonicalArtworkUrl = sanitizedArt,
+            progressFraction = safeFraction,
+            currentPositionMs = item.currentPositionMs.coerceAtLeast(0L),
+            durationMs = item.durationMs.coerceAtLeast(0L),
+            updatedAt = normalizedTs,
+            confirmedEmpty = false
+        )
     }
 
     private fun readRawRecord(file: File): RawSnapshotRecord? {
@@ -316,6 +542,139 @@ object ContinueWatchingSnapshotStore {
         }
     }
 
+    suspend fun loadShelfSnapshot(
+        context: Context,
+        profileEmail: String?
+    ): List<ContinueWatchingDisplayData> = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            val file = getShelfSnapshotFile(context, profileEmail)
+            readShelfRecords(file).map { it.toDisplayData() }
+        }
+    }
+
+    suspend fun saveShelfSnapshot(
+        context: Context,
+        profileEmail: String?,
+        items: List<ContinueWatchingDisplayData>,
+        updatedAt: Long = System.currentTimeMillis()
+    ) = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            try {
+                val targetFile = getShelfSnapshotFile(context, profileEmail)
+                val previousRecords = readShelfRecords(targetFile)
+                val priorByMediaId = previousRecords.associate { it.mediaId to it.canonicalArtworkUrl }
+                val priorBySeriesId = previousRecords
+                    .mapNotNull { rec -> rec.seriesId?.let { it to rec.canonicalArtworkUrl } }
+                    .toMap()
+
+                val deduped = ArrayList<RawSnapshotRecord>(minOf(items.size, MAX_SHELF_SNAPSHOT_ITEMS))
+                val seenKeys = HashSet<String>()
+
+                for (item in items) {
+                    val cleanMediaId = item.mediaId.trim()
+                    if (cleanMediaId.isBlank()) continue
+                    val effectiveFraction = if (item.durationMs > 0L) {
+                        (item.currentPositionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        item.progressFraction.coerceIn(0f, 1f)
+                    }
+                    if (effectiveFraction >= 0.95f) continue
+
+                    val key = shelfCanonicalKey(item.isSeries, item.seriesId, cleanMediaId)
+                    if (!seenKeys.add(key)) continue
+
+                    deduped.add(buildRawShelfRecord(item, updatedAt, priorByMediaId, priorBySeriesId))
+                    if (deduped.size >= MAX_SHELF_SNAPSHOT_ITEMS) break
+                }
+
+                writeShelfRecordsAtomically(targetFile, deduped)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed saving Continue Watching shelf snapshot: ${e.message}", e)
+            }
+        }
+    }
+
+    suspend fun reconcileShelfSnapshotWithHero(
+        context: Context,
+        profileEmail: String?,
+        heroItem: ContinueWatchingDisplayData?,
+        confirmedEmpty: Boolean = false,
+        updatedAt: Long = System.currentTimeMillis()
+    ): List<ContinueWatchingDisplayData> = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            val targetFile = getShelfSnapshotFile(context, profileEmail)
+            if (confirmedEmpty) {
+                try {
+                    val tempFile = File(targetFile.parentFile, "$SHELF_SNAPSHOT_FILE_NAME.tmp")
+                    if (tempFile.exists()) tempFile.delete()
+                    if (targetFile.exists()) targetFile.delete()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed clearing shelf snapshot on confirmedEmpty: ${e.message}")
+                }
+                return@withLock emptyList()
+            }
+
+            try {
+                val existingRecords = readShelfRecords(targetFile)
+                val priorByMediaId = existingRecords.associate { it.mediaId to it.canonicalArtworkUrl }
+                val priorBySeriesId = existingRecords
+                    .mapNotNull { rec -> rec.seriesId?.let { it to rec.canonicalArtworkUrl } }
+                    .toMap()
+
+                val reconciled = ArrayList<RawSnapshotRecord>(MAX_SHELF_SNAPSHOT_ITEMS)
+                val seenKeys = HashSet<String>()
+
+                if (heroItem != null && heroItem.mediaId.trim().isNotBlank()) {
+                    val heroFraction = if (heroItem.durationMs > 0L) {
+                        (heroItem.currentPositionMs.toFloat() / heroItem.durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        heroItem.progressFraction.coerceIn(0f, 1f)
+                    }
+                    if (heroFraction < 0.95f) {
+                        val heroRecord = buildRawShelfRecord(heroItem, updatedAt, priorByMediaId, priorBySeriesId)
+                        reconciled.add(heroRecord)
+                        seenKeys.add(shelfCanonicalKey(heroRecord.isSeries, heroRecord.seriesId, heroRecord.mediaId))
+                    }
+                }
+
+                val heroMediaId = heroItem?.mediaId?.trim().orEmpty()
+                val heroSeriesId = heroItem?.seriesId?.trim()?.ifBlank { null }
+
+                for (existing in existingRecords) {
+                    if (reconciled.size >= MAX_SHELF_SNAPSHOT_ITEMS) break
+                    if (heroMediaId.isNotBlank() && existing.mediaId == heroMediaId) continue
+                    if (heroSeriesId != null && existing.seriesId == heroSeriesId) continue
+                    val key = shelfCanonicalKey(existing.isSeries, existing.seriesId, existing.mediaId)
+                    if (seenKeys.add(key)) {
+                        reconciled.add(existing)
+                    }
+                }
+
+                writeShelfRecordsAtomically(targetFile, reconciled)
+                reconciled.map { it.toDisplayData() }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed reconciling shelf snapshot with hero: ${e.message}", e)
+                emptyList()
+            }
+        }
+    }
+
+    suspend fun clearShelfSnapshot(
+        context: Context,
+        profileEmail: String?
+    ) = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            try {
+                val targetFile = getShelfSnapshotFile(context, profileEmail)
+                val tempFile = File(targetFile.parentFile, "$SHELF_SNAPSHOT_FILE_NAME.tmp")
+                if (tempFile.exists()) tempFile.delete()
+                if (targetFile.exists()) targetFile.delete()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed clearing Continue Watching shelf snapshot: ${e.message}")
+            }
+        }
+    }
+
     private data class InProgressCandidate(
         val mediaId: String,
         val seriesId: String?,
@@ -331,20 +690,15 @@ object ContinueWatchingSnapshotStore {
         val thumbnailUrl: String
     )
 
-    /**
-     * Derives the single highest-timestamp in-progress item from typed history entries,
-     * excluding anything marked watched, in [watchedIds], in [archivedIds], or >= 95% complete.
-     * Enriches title/artwork from [MetadataDiskCache] and strictly rejects Drive video frame URLs.
-     */
-    suspend fun deriveTopInProgressItem(
+    private suspend fun collectInProgressCandidates(
         context: Context,
         entries: Map<String, AndroidTypedEntry>,
-        watchedIds: Set<String> = emptySet(),
-        archivedIds: Set<String> = emptySet(),
-        archivedItems: Map<String, HistoryItemEntityV2> = AndroidWatchHistoryManager.snapshotArchivedItems(),
-        minPositionMs: Long = 3000L
-    ): Pair<ContinueWatchingDisplayData, Long>? = withContext(Dispatchers.IO) {
-        if (entries.isEmpty() && archivedItems.isEmpty()) return@withContext null
+        watchedIds: Set<String>,
+        archivedIds: Set<String>,
+        archivedItems: Map<String, HistoryItemEntityV2>,
+        minPositionMs: Long
+    ): List<InProgressCandidate> {
+        if (entries.isEmpty() && archivedItems.isEmpty()) return emptyList()
         runCatching { MetadataDiskCache.ensureLoaded(context.applicationContext) }
 
         val candidates = mutableListOf<InProgressCandidate>()
@@ -492,92 +846,182 @@ object ContinueWatchingSnapshotStore {
             }
         }
 
-        val winner = candidates.maxByOrNull { it.timestamp } ?: return@withContext null
+        return candidates
+    }
 
-        val displayData = if (winner.isSeries) {
-            val parsedSe = OnlineMetadataResolver.extractSeasonAndEpisode(winner.title)
+    private fun extractSeriesTitleForCandidate(candidate: InProgressCandidate): String {
+        return candidate.seriesTitle?.trim()?.ifBlank { null }
+            ?: candidate.title
+                .replace(Regex("(?i)\\s*[-•:]?\\s*S0*\\d+[:\\s._-]*E0*\\d+.*$"), "")
+                .trim(' ', '-', '•', ':')
+                .ifBlank { "TV Series" }
+    }
+
+    private suspend fun buildDisplayData(
+        context: Context,
+        candidate: InProgressCandidate
+    ): ContinueWatchingDisplayData {
+        return if (candidate.isSeries) {
+            val parsedSe = OnlineMetadataResolver.extractSeasonAndEpisode(candidate.title)
             val sNum = when {
-                winner.seasonNumber > 0 -> winner.seasonNumber
+                candidate.seasonNumber > 0 -> candidate.seasonNumber
                 parsedSe != null -> parsedSe.first
                 else -> 1
             }
             val eNum = when {
-                winner.episodeNumber > 0 -> winner.episodeNumber
+                candidate.episodeNumber > 0 -> candidate.episodeNumber
                 parsedSe != null -> parsedSe.second
                 else -> 1
             }
-            val rawSeriesTitle = winner.seriesTitle?.trim()?.ifBlank { null }
-                ?: winner.title
-                    .replace(Regex("(?i)\\s*[-•:]?\\s*S0*\\d+[:\\s._-]*E0*\\d+.*$"), "")
-                    .trim(' ', '-', '•', ':')
-                    .ifBlank { "TV Series" }
+            val rawSeriesTitle = extractSeriesTitleForCandidate(candidate)
             val normSeries = WatchlistManager.normalizeTitle(rawSeriesTitle)
             val epDisk = MetadataDiskCache.get("ep_${normSeries}_s${sNum}e${eNum}")
             val seriesDisk = MetadataDiskCache.get("series_$normSeries")
                 ?: MetadataDiskCache.get("series:${rawSeriesTitle.trim().lowercase()}")
 
             val resolvedSeriesTitle = seriesDisk?.title?.takeIf { it.isNotBlank() } ?: rawSeriesTitle
-            val sanitizedEp = OnlineMetadataResolver.sanitizeEpisodeTitle(winner.title, resolvedSeriesTitle, sNum, eNum)
+            val sanitizedEp = OnlineMetadataResolver.sanitizeEpisodeTitle(candidate.title, resolvedSeriesTitle, sNum, eNum)
             val cleanEpTitle = epDisk?.title?.takeIf { it.isNotBlank() && !it.startsWith("Episode", ignoreCase = true) }
                 ?: sanitizedEp.takeIf { it.isNotBlank() }
                 ?: "Episode $eNum"
 
-            val officialArt = listOfNotNull(
+            val officialCandidates = listOfNotNull(
                 epDisk?.stillUrl,
                 epDisk?.posterUrl,
                 seriesDisk?.backdropUrl,
                 seriesDisk?.posterUrl,
-                winner.thumbnailUrl
+                candidate.thumbnailUrl
             ).map { it.trim() }
-                .firstOrNull { it.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(it) }
-                .orEmpty()
+                .filter { it.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(it) }
+
+            val artKey = "cw_art_${candidate.seriesId?.takeIf { it.isNotBlank() } ?: candidate.mediaId}"
+            val officialArt = sanitizeNonDriveUrl(
+                MediaArtworkResolver.resolveBestArtwork(artKey, *officialCandidates.toTypedArray())
+            )
 
             val epCode = "S${sNum.toString().padStart(2, '0')}:E${eNum.toString().padStart(2, '0')}"
             ContinueWatchingDisplayData(
-                mediaId = winner.mediaId,
-                seriesId = winner.seriesId,
+                mediaId = candidate.mediaId,
+                seriesId = candidate.seriesId,
                 isSeries = true,
                 displayHeader = resolvedSeriesTitle,
                 displayTitle = "$epCode • $cleanEpTitle",
                 displayThumbnailUrl = officialArt,
-                progressFraction = winner.progressFraction.coerceIn(0f, 1f),
-                currentPositionMs = winner.positionMs,
-                durationMs = winner.durationMs,
+                progressFraction = candidate.progressFraction.coerceIn(0f, 1f),
+                currentPositionMs = candidate.positionMs,
+                durationMs = candidate.durationMs,
                 seriesTitle = resolvedSeriesTitle,
                 seasonNumber = sNum,
                 episodeNumber = eNum,
                 episodeTitle = cleanEpTitle
             )
         } else {
-            val rawMovieTitle = winner.title.ifBlank { "Movie" }
+            val rawMovieTitle = candidate.title.ifBlank { "Movie" }
             val cleanTitle = DriveRepository.cleanVideoTitle(rawMovieTitle)
-            val cachedMeta = OnlineMetadataResolver.getCachedMovieMetadata(context, winner.mediaId)
+            val cachedMeta = OnlineMetadataResolver.getCachedMovieMetadata(context, candidate.mediaId)
                 ?: OnlineMetadataResolver.getCachedMovieMetadata(context, cleanTitle)
             val officialTitle = cachedMeta?.officialTitle?.takeIf { it.isNotBlank() } ?: cleanTitle
-            val officialArt = listOfNotNull(
+            val officialCandidates = listOfNotNull(
                 cachedMeta?.posterUrl,
-                winner.thumbnailUrl
+                candidate.thumbnailUrl
             ).map { it.trim() }
-                .firstOrNull { it.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(it) }
-                .orEmpty()
+                .filter { it.isNotBlank() && !OnlineMetadataResolver.isDriveVideoFrameUrl(it) }
+
+            val moviePosterKey = "movie_poster_${MediaArtworkResolver.cleanSearchTitle(officialTitle)}"
+            val officialArt = sanitizeNonDriveUrl(
+                MediaArtworkResolver.resolveBestArtwork(moviePosterKey, *officialCandidates.toTypedArray())
+            ).ifBlank {
+                sanitizeNonDriveUrl(
+                    MediaArtworkResolver.resolveBestArtwork("cw_art_${candidate.mediaId}", *officialCandidates.toTypedArray())
+                )
+            }
 
             ContinueWatchingDisplayData(
-                mediaId = winner.mediaId,
+                mediaId = candidate.mediaId,
                 seriesId = null,
                 isSeries = false,
                 displayHeader = officialTitle,
                 displayTitle = "Movie • Cinema",
                 displayThumbnailUrl = officialArt,
-                progressFraction = winner.progressFraction.coerceIn(0f, 1f),
-                currentPositionMs = winner.positionMs,
-                durationMs = winner.durationMs,
+                progressFraction = candidate.progressFraction.coerceIn(0f, 1f),
+                currentPositionMs = candidate.positionMs,
+                durationMs = candidate.durationMs,
                 seriesTitle = officialTitle,
                 seasonNumber = 0,
                 episodeNumber = 0,
                 episodeTitle = officialTitle
             )
         }
+    }
 
-        displayData to winner.timestamp
+    /**
+     * Derives the single highest-timestamp in-progress item from typed history entries,
+     * excluding anything marked watched, in [watchedIds], in [archivedIds], or >= 95% complete.
+     * Enriches title/artwork from [MetadataDiskCache] and strictly rejects Drive video frame URLs.
+     */
+    suspend fun deriveTopInProgressItem(
+        context: Context,
+        entries: Map<String, AndroidTypedEntry>,
+        watchedIds: Set<String> = emptySet(),
+        archivedIds: Set<String> = emptySet(),
+        archivedItems: Map<String, HistoryItemEntityV2> = AndroidWatchHistoryManager.snapshotArchivedItems(),
+        minPositionMs: Long = 3000L
+    ): Pair<ContinueWatchingDisplayData, Long>? = withContext(Dispatchers.IO) {
+        val candidates = collectInProgressCandidates(
+            context = context,
+            entries = entries,
+            watchedIds = watchedIds,
+            archivedIds = archivedIds,
+            archivedItems = archivedItems,
+            minPositionMs = minPositionMs
+        )
+        val winner = candidates.maxByOrNull { it.timestamp } ?: return@withContext null
+        buildDisplayData(context, winner) to winner.timestamp
+    }
+
+    /**
+     * Derives up to [maxItems] in-progress Continue Watching shelf items sorted by descending
+     * timestamp, deduplicating series by seriesId / normalized series title so each show
+     * appears once at its latest active episode.
+     */
+    suspend fun deriveInProgressShelfItems(
+        context: Context,
+        entries: Map<String, AndroidTypedEntry>,
+        watchedIds: Set<String> = emptySet(),
+        archivedIds: Set<String> = emptySet(),
+        archivedItems: Map<String, HistoryItemEntityV2> = AndroidWatchHistoryManager.snapshotArchivedItems(),
+        minPositionMs: Long = 3000L,
+        maxItems: Int = MAX_SHELF_SNAPSHOT_ITEMS
+    ): List<ContinueWatchingDisplayData> = withContext(Dispatchers.IO) {
+        if (maxItems <= 0) return@withContext emptyList()
+        val candidates = collectInProgressCandidates(
+            context = context,
+            entries = entries,
+            watchedIds = watchedIds,
+            archivedIds = archivedIds,
+            archivedItems = archivedItems,
+            minPositionMs = minPositionMs
+        )
+        if (candidates.isEmpty()) return@withContext emptyList()
+
+        val sorted = candidates.sortedByDescending { it.timestamp }
+        val selected = ArrayList<InProgressCandidate>(minOf(sorted.size, maxItems))
+        val seenSeriesIds = HashSet<String>()
+        val seenSeriesTitles = HashSet<String>()
+        val seenMediaIds = HashSet<String>()
+
+        for (candidate in sorted) {
+            if (!seenMediaIds.add(candidate.mediaId)) continue
+            if (candidate.isSeries) {
+                val cleanSeriesId = candidate.seriesId?.trim()?.ifBlank { null }
+                val normTitle = WatchlistManager.normalizeTitle(extractSeriesTitleForCandidate(candidate))
+                if (cleanSeriesId != null && !seenSeriesIds.add(cleanSeriesId)) continue
+                if (normTitle.isNotBlank() && !seenSeriesTitles.add(normTitle)) continue
+            }
+            selected.add(candidate)
+            if (selected.size >= maxItems) break
+        }
+
+        selected.map { buildDisplayData(context, it) }
     }
 }

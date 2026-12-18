@@ -1,14 +1,17 @@
 package com.clotube.app.ui.screens
 
+import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,6 +41,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
@@ -89,6 +93,7 @@ import com.clotube.app.data.RecentSearchEntry
 import com.clotube.app.data.SearchHistoryManager
 import com.clotube.app.data.WatchlistManager
 import com.clotube.app.data.metadata.GlobalSearchResult
+import com.clotube.app.data.metadata.OnlineMetadataResolver
 import com.clotube.app.model.Movie
 import com.clotube.app.model.Series
 import com.clotube.app.model.WatchlistMediaType
@@ -119,7 +124,7 @@ enum class SearchAvailabilityFilter(val label: String) {
 enum class SearchMediaTypeFilter(val label: String) {
     ALL("All Types"),
     MOVIES("Movies"),
-    TV_SERIES("TV Series")
+    TV_SERIES("Series")
 }
 
 enum class SearchStatusFilter(val label: String, val status: WatchlistStatus?) {
@@ -127,6 +132,14 @@ enum class SearchStatusFilter(val label: String, val status: WatchlistStatus?) {
     WATCH_LATER("Watch Later", WatchlistStatus.WATCH_LATER),
     WATCHED("Watched", WatchlistStatus.WATCHED),
     REWATCH("Rewatch", WatchlistStatus.REWATCH)
+}
+
+enum class SearchRatingFilter(val label: String, val minRating: Float) {
+    ANY("Any Rating", 0f),
+    SIX_PLUS("6.0+", 6.0f),
+    SEVEN_PLUS("7.0+", 7.0f),
+    EIGHT_PLUS("8.0+", 8.0f),
+    NINE_PLUS("9.0+", 9.0f)
 }
 
 enum class SearchSortOption(val label: String) {
@@ -147,7 +160,31 @@ fun SearchScreen(
     seriesList: List<Series>,
     onMovieSelected: (Movie) -> Unit,
     onSeriesSelected: (Series) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
+    onOpenTitleDetail: ((
+        title: String,
+        mediaType: WatchlistMediaType,
+        imdbId: String,
+        tmdbId: Int?,
+        year: String,
+        posterUrl: String,
+        backdropUrl: String,
+        driveMovieId: String,
+        driveSeriesId: String
+    ) -> Unit)? = null,
+    onOpenTitleDetailWithOverview: ((
+        title: String,
+        mediaType: WatchlistMediaType,
+        imdbId: String,
+        tmdbId: Int?,
+        year: String,
+        posterUrl: String,
+        backdropUrl: String,
+        driveMovieId: String,
+        driveSeriesId: String,
+        overview: String
+    ) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -187,8 +224,24 @@ fun SearchScreen(
     var selectedAvailability by rememberSaveable { mutableStateOf(SearchAvailabilityFilter.ALL) }
     var selectedTypeFilter by rememberSaveable { mutableStateOf(SearchMediaTypeFilter.ALL) }
     var selectedStatusFilter by rememberSaveable { mutableStateOf(SearchStatusFilter.ANY) }
+    var selectedRatingFilter by rememberSaveable { mutableStateOf(SearchRatingFilter.ANY) }
     var selectedSortOption by rememberSaveable { mutableStateOf(SearchSortOption.RELEVANCE) }
+    var isRatingMenuOpen by remember { mutableStateOf(false) }
     var isSortMenuOpen by remember { mutableStateOf(false) }
+
+    val hasActiveFilters = selectedAvailability != SearchAvailabilityFilter.ALL ||
+        selectedTypeFilter != SearchMediaTypeFilter.ALL ||
+        selectedStatusFilter != SearchStatusFilter.ANY ||
+        selectedRatingFilter != SearchRatingFilter.ANY ||
+        selectedSortOption != SearchSortOption.RELEVANCE
+
+    fun clearAllFilters() {
+        selectedAvailability = SearchAvailabilityFilter.ALL
+        selectedTypeFilter = SearchMediaTypeFilter.ALL
+        selectedStatusFilter = SearchStatusFilter.ANY
+        selectedRatingFilter = SearchRatingFilter.ANY
+        selectedSortOption = SearchSortOption.RELEVANCE
+    }
 
     // Bottom Sheet targets
     var targetForBookmarkSheet by remember { mutableStateOf<GlobalSearchResult?>(null) }
@@ -200,6 +253,7 @@ fun SearchScreen(
         selectedAvailability,
         selectedTypeFilter,
         selectedStatusFilter,
+        selectedRatingFilter,
         selectedSortOption,
         effectiveMovies,
         effectiveSeries,
@@ -242,6 +296,15 @@ fun SearchScreen(
             }
         }
 
+        // 3B. Minimum IMDb / Catalog Rating filter
+        if (selectedRatingFilter != SearchRatingFilter.ANY) {
+            val minRating = selectedRatingFilter.minRating
+            stream = stream.filter { item ->
+                val numericRating = item.rating.trim().toFloatOrNull() ?: 0f
+                numericRating >= minRating
+            }
+        }
+
         // 4. Sort ordering
         val sortedList = when (selectedSortOption) {
             SearchSortOption.RELEVANCE -> stream.toList()
@@ -275,6 +338,9 @@ fun SearchScreen(
         dedupedMap.values.toList()
     }
 
+    val driveResults = remember(filteredResults) { filteredResults.filter { it.isInDrive } }
+    val cloudResults = remember(filteredResults) { filteredResults.filter { !it.isInDrive } }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -301,9 +367,23 @@ fun SearchScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = if (onBack != null) 6.dp else 14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (onBack != null) {
+                            IconButton(
+                                onClick = onBack,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = "Back to Discover",
+                                    tint = TextPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
                         Icon(
                             imageVector = Icons.Rounded.Search,
                             contentDescription = "Search",
@@ -550,6 +630,91 @@ fun SearchScreen(
                     )
                 }
 
+                // Minimum Rating Filter Chip + DropdownMenu
+                item {
+                    val isRatingActive = selectedRatingFilter != SearchRatingFilter.ANY
+                    Box {
+                        Surface(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                isRatingMenuOpen = true
+                            },
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (isRatingActive) Color(0x26F5C518) else SurfaceDefault,
+                            border = BorderStroke(
+                                0.5.dp,
+                                if (isRatingActive) Color(0x88F5C518) else SurfaceBorder
+                            )
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Star,
+                                    contentDescription = "Rating Filter",
+                                    tint = if (isRatingActive) Color(0xFFF5C518) else TextSecondary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = selectedRatingFilter.label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isRatingActive) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isRatingActive) Color(0xFFF5C518) else TextSecondary
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = isRatingMenuOpen,
+                            onDismissRequest = { isRatingMenuOpen = false },
+                            modifier = Modifier.background(SurfaceElevated)
+                        ) {
+                            SearchRatingFilter.values().forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            if (option != SearchRatingFilter.ANY) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Star,
+                                                    contentDescription = null,
+                                                    tint = Color(0xFFF5C518),
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = option.label,
+                                                fontSize = 12.sp,
+                                                color = if (selectedRatingFilter == option) AccentBlue else TextPrimary,
+                                                fontWeight = if (selectedRatingFilter == option) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        selectedRatingFilter = option
+                                        isRatingMenuOpen = false
+                                    },
+                                    colors = MenuDefaults.itemColors(textColor = TextPrimary)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Vertical divider
+                item {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(18.dp)
+                            .background(SurfaceBorder)
+                    )
+                }
+
                 // Sort Dropdown Button
                 item {
                     Box {
@@ -606,6 +771,28 @@ fun SearchScreen(
                         }
                     }
                 }
+
+                if (hasActiveFilters) {
+                    item {
+                        Surface(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                clearAllFilters()
+                            },
+                            shape = RoundedCornerShape(18.dp),
+                            color = Color(0x1F3877EE),
+                            border = BorderStroke(0.5.dp, Color(0x663877EE))
+                        ) {
+                            Text(
+                                text = "Clear Filters",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AccentBlue,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(6.dp))
@@ -613,7 +800,7 @@ fun SearchScreen(
             // ========================================================
             // 3. RESULTS GRID OR EMPTY STATE
             // ========================================================
-            if (filteredResults.isEmpty()) {
+            if (driveResults.isEmpty() && cloudResults.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -643,7 +830,13 @@ fun SearchScreen(
                         Spacer(modifier = Modifier.height(16.dp))
 
                         Text(
-                            text = if (rawQuery.isNotEmpty()) "No Matching Titles" else "Explore Global Entertainment",
+                            text = if (isSearchingOnline) {
+                                "Searching Global Catalog..."
+                            } else if (rawQuery.isNotEmpty()) {
+                                "No Matching Titles"
+                            } else {
+                                "Explore Global Entertainment"
+                            },
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary,
@@ -653,10 +846,12 @@ fun SearchScreen(
                         Spacer(modifier = Modifier.height(6.dp))
 
                         Text(
-                            text = if (rawQuery.isNotEmpty()) {
+                            text = if (isSearchingOnline) {
+                                "Querying your Drive library and 7 global entertainment databases for \"$rawQuery\"..."
+                            } else if (rawQuery.isNotEmpty()) {
                                 "No titles matched \"$rawQuery\". Try checking the spelling or relaxing active filters."
                             } else {
-                                "Search for any movie or TV series worldwide (e.g. \"Inception\", \"Interstellar\"), even if not currently in your Google Drive."
+                                "Search for any movie or series worldwide (e.g. \"Inception\", \"Interstellar\"), even if not currently in your Google Drive."
                             },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Normal,
@@ -664,6 +859,27 @@ fun SearchScreen(
                             textAlign = TextAlign.Center,
                             lineHeight = 17.sp
                         )
+
+                        if (hasActiveFilters && !isSearchingOnline) {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Surface(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    clearAllFilters()
+                                },
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color(0x1F3877EE),
+                                border = BorderStroke(1.dp, Color(0x663877EE))
+                            ) {
+                                Text(
+                                    text = "Clear Filters",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AccentBlue,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
                     }
                 }
             } else {
@@ -674,56 +890,49 @@ fun SearchScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    // Results count subheader
-                    item(span = { GridItemSpan(3) }) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    if (driveResults.isNotEmpty()) {
+                        item(
+                            key = "header_drive_media",
+                            span = { GridItemSpan(maxLineSpan) },
+                            contentType = "section_header"
                         ) {
-                            Text(
-                                text = "SEARCH RESULTS",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextTertiary,
-                                letterSpacing = 1.sp
-                            )
-                            Text(
-                                text = "${filteredResults.size} titles",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Normal,
-                                color = TextTertiary
+                            SearchSectionHeader(
+                                title = "IN DRIVE MEDIA",
+                                count = driveResults.size,
+                                isDriveSection = true
                             )
                         }
-                    }
 
-                    items(filteredResults, key = { it.driveMovie?.id ?: it.driveSeries?.id ?: (it.id + "_" + it.normalizedTitle) }) { item ->
-                        val itemStatus = WatchlistManager.getStatus(item.id, item.title)
-                        val matchedDriveMovie = item.driveMovie
-                            ?: remember(item.id, item.title, effectiveMovies) {
-                                DriveCatalogMatcher.findMatchingDriveMovie(effectiveMovies, item.id, item.title)
-                            }
-                        val matchedDriveSeries = item.driveSeries
-                            ?: remember(item.id, item.title, effectiveSeries) {
-                                if (matchedDriveMovie == null) {
-                                    DriveCatalogMatcher.findMatchingDriveSeries(effectiveSeries, item.id, item.title)
-                                } else null
-                            }
-                        val isItemInDrive = item.isInDrive || matchedDriveMovie != null || matchedDriveSeries != null
-
-                        SearchGridCard(
-                            result = item,
-                            watchlistStatus = itemStatus,
-                            isInDrive = isItemInDrive,
-                            onCardClick = {
-                                if (rawQuery.trim().length >= 2) {
-                                    coroutineScope.launch {
-                                        SearchHistoryManager.addSearchQuery(context, rawQuery)
-                                    }
+                        items(
+                            items = driveResults,
+                            key = { "drive_${it.id}_${it.mediaType}" },
+                            contentType = { "search_card" }
+                        ) { item ->
+                            val itemStatus = WatchlistManager.getStatus(item.id, item.title)
+                            val matchedDriveMovie = item.driveMovie
+                                ?: remember(item.id, item.title, effectiveMovies) {
+                                    DriveCatalogMatcher.findMatchingDriveMovie(effectiveMovies, item.id, item.title)
                                 }
-                                if (isItemInDrive) {
+                            val matchedDriveSeries = item.driveSeries
+                                ?: remember(item.id, item.title, effectiveSeries) {
+                                    if (matchedDriveMovie == null) {
+                                        DriveCatalogMatcher.findMatchingDriveSeries(effectiveSeries, item.id, item.title)
+                                    } else null
+                                }
+
+                            SearchGridCard(
+                                result = item,
+                                watchlistStatus = itemStatus,
+                                isInDrive = true,
+                                onCardClick = {
+                                    if (rawQuery.trim().length >= 2) {
+                                        coroutineScope.launch {
+                                            SearchHistoryManager.addSearchQuery(context, rawQuery)
+                                        }
+                                    }
+                                    if (item.overview.isNotBlank()) {
+                                        OnlineMetadataResolver.seedOverviewHint(item.title, item.mediaType, item.overview)
+                                    }
                                     if (item.mediaType == WatchlistMediaType.SERIES || matchedDriveSeries != null) {
                                         val s = matchedDriveSeries
                                             ?: effectiveSeries.find { it.id == item.id }
@@ -735,20 +944,64 @@ fun SearchScreen(
                                             ?: Movie(id = item.id, title = item.title, thumbnailUrl = item.posterUrl)
                                         onMovieSelected(m)
                                     }
-                                } else {
-                                    // Non-Drive title: launch action bottom sheet
-                                    targetForExternalSheet = item
-                                }
-                            },
-                            onBookmarkClick = {
-                                if (rawQuery.trim().length >= 2) {
-                                    coroutineScope.launch {
-                                        SearchHistoryManager.addSearchQuery(context, rawQuery)
+                                },
+                                onBookmarkClick = {
+                                    if (rawQuery.trim().length >= 2) {
+                                        coroutineScope.launch {
+                                            SearchHistoryManager.addSearchQuery(context, rawQuery)
+                                        }
                                     }
+                                    targetForBookmarkSheet = item
                                 }
-                                targetForBookmarkSheet = item
-                            }
-                        )
+                            )
+                        }
+                    }
+
+                    if (cloudResults.isNotEmpty()) {
+                        item(
+                            key = "header_cloud_catalog",
+                            span = { GridItemSpan(maxLineSpan) },
+                            contentType = "section_header"
+                        ) {
+                            SearchSectionHeader(
+                                title = "SEARCHED FROM THE CLOUD",
+                                count = cloudResults.size,
+                                isDriveSection = false,
+                                modifier = if (driveResults.isNotEmpty()) Modifier.padding(top = 12.dp) else Modifier
+                            )
+                        }
+
+                        items(
+                            items = cloudResults,
+                            key = { "cloud_${it.id}_${it.mediaType}" },
+                            contentType = { "search_card" }
+                        ) { item ->
+                            val itemStatus = WatchlistManager.getStatus(item.id, item.title)
+                            SearchGridCard(
+                                result = item,
+                                watchlistStatus = itemStatus,
+                                isInDrive = false,
+                                onCardClick = {
+                                    if (rawQuery.trim().length >= 2) {
+                                        coroutineScope.launch {
+                                            SearchHistoryManager.addSearchQuery(context, rawQuery)
+                                        }
+                                    }
+                                    if (item.overview.isNotBlank()) {
+                                        OnlineMetadataResolver.seedOverviewHint(item.title, item.mediaType, item.overview)
+                                    }
+                                    targetForExternalSheet = item
+                                },
+                                onBookmarkClick = {
+                                    if (rawQuery.trim().length >= 2) {
+                                        coroutineScope.launch {
+                                            SearchHistoryManager.addSearchQuery(context, rawQuery)
+                                        }
+                                    }
+                                    targetForBookmarkSheet = item
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -787,9 +1040,50 @@ fun SearchScreen(
     }
 }
 
+@Composable
+private fun SearchSectionHeader(
+    title: String,
+    count: Int,
+    isDriveSection: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = TextSecondary,
+            letterSpacing = 1.sp
+        )
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = if (isDriveSection) Color(0x263877EE) else SurfaceElevated,
+            border = BorderStroke(
+                0.5.dp,
+                if (isDriveSection) Color(0x663877EE) else SurfaceBorder
+            )
+        ) {
+            Text(
+                text = count.toString(),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (isDriveSection) AccentBlue else TextSecondary,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+            )
+        }
+    }
+}
+
 /**
  * Individual 2:3 vertical poster card displayed in the hybrid Global Search grid.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SearchGridCard(
     result: GlobalSearchResult,
@@ -799,6 +1093,8 @@ private fun SearchGridCard(
     onBookmarkClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val artworkUrl = result.posterUrl.ifBlank { result.backdropUrl }
 
@@ -806,10 +1102,14 @@ private fun SearchGridCard(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(
+            .combinedClickable(
                 interactionSource = interactionSource,
                 indication = ripple(bounded = true),
-                onClick = onCardClick
+                onClick = onCardClick,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onBookmarkClick()
+                }
             )
     ) {
         // Poster Box (2:3 aspect ratio)
@@ -822,11 +1122,16 @@ private fun SearchGridCard(
                 .border(BorderStroke(0.5.dp, SurfaceBorder), RoundedCornerShape(10.dp))
         ) {
             if (artworkUrl.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
+                val imageRequest = remember(artworkUrl, result.id) {
+                    ImageRequest.Builder(context)
                         .data(artworkUrl)
-                        .crossfade(180)
-                        .build(),
+                        .size(240, 360)
+                        .bitmapConfig(Bitmap.Config.HARDWARE)
+                        .crossfade(false)
+                        .build()
+                }
+                AsyncImage(
+                    model = imageRequest,
                     contentDescription = result.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -1029,7 +1334,7 @@ private fun RecentSearchesSection(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 Text(
-                    text = "Search for any movie or TV series in your Google Drive or worldwide.",
+                    text = "Search for any movie or series in your Google Drive or worldwide.",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Normal,
                     color = TextSecondary,
