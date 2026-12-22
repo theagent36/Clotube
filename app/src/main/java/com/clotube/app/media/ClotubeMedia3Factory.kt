@@ -3,7 +3,9 @@ package com.clotube.app.media
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import androidx.annotation.Keep
 import androidx.annotation.OptIn
+import androidx.media3.common.C as Media3C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
@@ -21,12 +23,58 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegMediaSourceFactory
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Authenticator
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+@Keep
+class StreamHttpDiagnostics {
+    @Volatile
+    var lastHttpCode: Int = 0
+        private set
+
+    @Volatile
+    var lastHttpErrorSummary: String = ""
+        private set
+
+    @Volatile
+    var lastHttpTimestampMs: Long = 0L
+        private set
+
+    @Volatile
+    var lastContentType: String = ""
+        private set
+
+    fun recordResponse(code: Int, contentType: String, errorSummary: String = "") {
+        lastHttpCode = code
+        lastContentType = contentType
+        if (errorSummary.isNotBlank() || code >= 400) {
+            lastHttpErrorSummary = errorSummary.ifBlank { "HTTP $code" }
+        } else if (code in 200..299) {
+            lastHttpErrorSummary = ""
+        }
+        lastHttpTimestampMs = System.currentTimeMillis()
+    }
+
+    fun recordIoFailure(summary: String) {
+        lastHttpCode = 0
+        lastHttpErrorSummary = summary
+        lastHttpTimestampMs = System.currentTimeMillis()
+    }
+
+    fun reset() {
+        lastHttpCode = 0
+        lastHttpErrorSummary = ""
+        lastHttpTimestampMs = 0L
+        lastContentType = ""
+    }
+}
 
 @OptIn(UnstableApi::class)
 object ClotubeMedia3Factory {
@@ -40,10 +88,15 @@ object ClotubeMedia3Factory {
         "google.com"
     )
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
     fun buildStreamOkHttpClient(
         tokenProvider: () -> String?,
-        onTokenExpired: () -> String?
+        onTokenExpired: () -> String?,
+        diagnostics: StreamHttpDiagnostics? = null
     ): OkHttpClient {
+        val lastLoggedRangeRef = AtomicReference("")
+
         val authAndUserAgentInterceptor = Interceptor { chain ->
             val original = chain.request()
             val builder = original.newBuilder()
@@ -65,14 +118,13 @@ object ClotubeMedia3Factory {
             val response = try {
                 chain.proceed(request)
             } catch (ioe: IOException) {
-                // Retry once on transient socket resets before errors reach libavformat
-                if (request.method.equals("GET", ignoreCase = true) ||
-                    request.method.equals("HEAD", ignoreCase = true)
-                ) {
-                    chain.proceed(request)
-                } else {
-                    throw ioe
-                }
+                val summary = "${ioe.javaClass.simpleName}: ${ioe.message.orEmpty().take(96)}"
+                diagnostics?.recordIoFailure(summary)
+                Log.w(
+                    MEDIA3_STREAM_TAG,
+                    "HTTP_IO_FAIL url=${sanitizeUrlString(request.url.toString())} reqRange=${request.header("Range").orEmpty()} err=$summary"
+                )
+                throw ioe
             }
 
             val ct = response.header("Content-Type").orEmpty()
@@ -84,45 +136,77 @@ object ClotubeMedia3Factory {
                 ct.contains("html", ignoreCase = true) ||
                 ct.contains("text", ignoreCase = true)
             val isRangeStartZero = rangeHdr.startsWith("bytes=0-", ignoreCase = true)
+            val isAuthOrQuotaCode = response.code == 401 || response.code == 403 || response.code == 429
+            val rangeKey = "${original.url.encodedPath}|$rangeHdr"
+            val isNewSeekRange = rangeHdr.isNotEmpty() && lastLoggedRangeRef.getAndSet(rangeKey) != rangeKey
 
-            if (!response.isSuccessful || isTextOrJson || isRangeStartZero || rangeHdr.isEmpty()) {
+            val shouldPeekBody = isAuthOrQuotaCode || !response.isSuccessful || isTextOrJson || cl in 1L..4096L
+            val preview = if (shouldPeekBody) {
+                runCatching {
+                    response.peekBody(256).string()
+                        .replace('\n', ' ')
+                        .replace('\r', ' ')
+                        .replace(WHITESPACE_REGEX, " ")
+                        .trim()
+                }.getOrNull().orEmpty()
+            } else {
+                ""
+            }
+
+            val errorSummary = if (!response.isSuccessful || isAuthOrQuotaCode) {
+                extractDriveErrorSummary(response.code, preview)
+            } else {
+                ""
+            }
+            diagnostics?.recordResponse(response.code, ct, errorSummary)
+
+            if (!response.isSuccessful || isAuthOrQuotaCode || isTextOrJson || isRangeStartZero || rangeHdr.isEmpty() || isNewSeekRange) {
                 val safeUrl = sanitizeUrlString(response.request.url.toString())
                 Log.i(
                     MEDIA3_STREAM_TAG,
                     "HTTP ${response.code} url=$safeUrl finalHost=${response.request.url.host} reqRange=$rangeHdr contentType=$ct contentLength=$cl contentRange=$cr contentEncoding=$ce"
                 )
             }
-            if (!response.isSuccessful || isTextOrJson || cl in 1L..4096L) {
-                val preview = runCatching {
-                    response.peekBody(128).string().replace('\n', ' ').replace('\r', ' ').trim()
-                }.getOrNull()
-                if (!preview.isNullOrEmpty()) {
-                    Log.w(MEDIA3_STREAM_TAG, "HTTP ${response.code} bodyPreview=$preview")
-                }
+            if (shouldPeekBody && preview.isNotEmpty()) {
+                Log.w(MEDIA3_STREAM_TAG, "HTTP ${response.code} bodyPreview=$preview")
             }
             response
         }
 
         val tokenAuthenticator = Authenticator { _, response ->
+            if (response.code != 401) return@Authenticator null
             if (!isDriveHost(response.request.url.host)) return@Authenticator null
-            if (responseCount(response) >= 2) return@Authenticator null
+            val attempt = responseCount(response)
+            if (attempt >= 2) {
+                Log.w(MEDIA3_STREAM_TAG, "Authenticator stopping retry after $attempt attempts for HTTP 401")
+                return@Authenticator null
+            }
 
             val refreshedToken = onTokenExpired()?.trim()
-            if (refreshedToken.isNullOrEmpty()) return@Authenticator null
+            if (refreshedToken.isNullOrEmpty()) {
+                Log.w(MEDIA3_STREAM_TAG, "Authenticator refresh returned empty token; giving up on HTTP 401")
+                return@Authenticator null
+            }
 
             val previousToken = response.request.header("Authorization")
                 ?.removePrefix("Bearer ")
                 ?.trim()
-            if (refreshedToken == previousToken) return@Authenticator null
+            if (refreshedToken == previousToken) {
+                Log.w(MEDIA3_STREAM_TAG, "Authenticator refresh returned identical token; stopping retry loop")
+                return@Authenticator null
+            }
 
+            Log.i(MEDIA3_STREAM_TAG, "Authenticator retrying HTTP 401 with refreshed token (attempt=$attempt)")
             response.request.newBuilder()
                 .header("Authorization", "Bearer $refreshedToken")
                 .build()
         }
 
         return OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
+            .pingInterval(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
@@ -131,18 +215,70 @@ object ClotubeMedia3Factory {
             .build()
     }
 
+    /**
+     * Evicts idle/stale pooled sockets strictly on Dispatchers.IO.
+     */
+    suspend fun evictStaleConnections(client: OkHttpClient) = withContext(Dispatchers.IO) {
+        runCatching {
+            client.connectionPool.evictAll()
+            Log.i(MEDIA3_STREAM_TAG, "Evicted stale OkHttp connections")
+        }.onFailure { err ->
+            Log.w(MEDIA3_STREAM_TAG, "Failed to evict stale OkHttp connections: ${err.message}")
+        }
+    }
+
+    /**
+     * Cancels all queued and running OkHttp calls tagged with [tag].
+     */
+    fun cancelTaggedCalls(client: OkHttpClient, tag: Any) {
+        runCatching {
+            for (call in client.dispatcher.queuedCalls()) {
+                if (call.request().tag() == tag) call.cancel()
+            }
+            for (call in client.dispatcher.runningCalls()) {
+                if (call.request().tag() == tag) call.cancel()
+            }
+        }
+    }
+
+    /**
+     * Cancels all queued and running OkHttp calls for a player-scoped [client].
+     */
+    fun cancelAllCalls(client: OkHttpClient) {
+        runCatching {
+            client.dispatcher.cancelAll()
+        }
+    }
+
     fun buildDriveDataSourceFactory(
         context: Context,
         okHttpClient: OkHttpClient,
         fileSizeLookup: (fileId: String) -> Long?,
-        simpleCache: SimpleCache? = null
+        simpleCache: SimpleCache? = null,
+        bypassCache: Boolean = false,
+        overrideFileSizeLength: () -> Boolean = { true },
+        blockCache: DriveBlockCache? = null,
+        bypassBlockCache: Boolean = false,
+        diagnostics: StreamHttpDiagnostics? = null
     ): DataSource.Factory {
         val httpFactory = OkHttpDataSource.Factory(okHttpClient)
             .setUserAgent(USER_AGENT)
 
-        val defaultFactory = DefaultDataSource.Factory(context.applicationContext, httpFactory)
+        val upstreamHttpFactory: DataSource.Factory = if (blockCache != null && !bypassBlockCache) {
+            DriveBlockCacheDataSource.Factory(
+                okHttpClient = okHttpClient,
+                blockCache = blockCache,
+                fallbackFactory = httpFactory,
+                fileSizeLookup = fileSizeLookup,
+                diagnostics = diagnostics
+            )
+        } else {
+            httpFactory
+        }
 
-        val baseFactory: DataSource.Factory = if (simpleCache != null) {
+        val defaultFactory = DefaultDataSource.Factory(context.applicationContext, upstreamHttpFactory)
+
+        val baseFactory: DataSource.Factory = if (simpleCache != null && !bypassCache) {
             val cacheKeyFactory = CacheKeyFactory { dataSpec ->
                 extractDriveFileId(dataSpec.uri)?.let { "drive:$it" } ?: dataSpec.uri.toString()
             }
@@ -158,11 +294,14 @@ object ClotubeMedia3Factory {
         return ResolvingDataSource.Factory(baseFactory) { dataSpec ->
             val fileId = extractDriveFileId(dataSpec.uri) ?: return@Factory dataSpec
             val totalBytes = fileSizeLookup(fileId)
+            val allowLengthOverride = overrideFileSizeLength()
             if (dataSpec.position == 0L && totalBytes != null) {
-                Log.i(MEDIA3_STREAM_TAG, "ResolvingDataSource fileId=$fileId fileSize=$totalBytes dataSpecLen=${dataSpec.length}")
+                Log.i(
+                    MEDIA3_STREAM_TAG,
+                    "ResolvingDataSource fileId=$fileId fileSize=$totalBytes dataSpecLen=${dataSpec.length} overrideLen=$allowLengthOverride bypassCache=$bypassCache"
+                )
             }
-            // C.LENGTH_UNSET (-1L); literal avoids shadowing by local androidx.media3.common.C stub
-            if (dataSpec.length != -1L || totalBytes == null) {
+            if (!allowLengthOverride || dataSpec.length != Media3C.LENGTH_UNSET.toLong() || totalBytes == null) {
                 return@Factory dataSpec
             }
             if (totalBytes >= 65_536L && totalBytes > dataSpec.position) {
@@ -210,6 +349,22 @@ object ClotubeMedia3Factory {
             FfmpegMediaSourceFactory(dataSourceFactory).createMediaSource(item)
         } else {
             DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item)
+        }
+    }
+
+    private fun extractDriveErrorSummary(code: Int, preview: String): String {
+        return when {
+            preview.contains("downloadQuotaExceeded", ignoreCase = true) -> "HTTP $code downloadQuotaExceeded"
+            preview.contains("rateLimitExceeded", ignoreCase = true) -> "HTTP $code rateLimitExceeded"
+            preview.contains("userRateLimitExceeded", ignoreCase = true) -> "HTTP $code userRateLimitExceeded"
+            preview.contains("invalidCredentials", ignoreCase = true) -> "HTTP $code invalidCredentials"
+            preview.contains("authError", ignoreCase = true) -> "HTTP $code authError"
+            preview.contains("quotaExceeded", ignoreCase = true) -> "HTTP $code quotaExceeded"
+            preview.contains("insufficientFilePermissions", ignoreCase = true) -> "HTTP $code insufficientPermissions"
+            code == 401 -> "HTTP 401 auth failed"
+            code == 403 -> "HTTP 403 quota / auth failed"
+            code == 429 -> "HTTP 429 rate limit exceeded"
+            else -> "HTTP $code"
         }
     }
 

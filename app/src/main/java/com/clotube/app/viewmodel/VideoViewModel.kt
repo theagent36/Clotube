@@ -498,7 +498,13 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         val token = tokenRepository.getValidAccessToken(forceRefresh)
         if (token.isNotBlank()) {
             _uiState.update { it.copy(accessToken = token) }
-            com.clotube.app.ClotubeApp.cachedBearerToken = token
+            val ts = if (!forceRefresh && com.clotube.app.ClotubeApp.cachedBearerToken == token && com.clotube.app.ClotubeApp.cachedBearerTokenTimestampMs > 0L) {
+                com.clotube.app.ClotubeApp.cachedBearerTokenTimestampMs
+            } else {
+                System.currentTimeMillis()
+            }
+            val src = if (com.clotube.app.data.ByocConfigManager.isByocConfigured(getApplication())) "BYOC" else "GMS"
+            com.clotube.app.ClotubeApp.updateCachedBearerToken(token, src, ts)
             return@withContext token
         }
         val repoToken = if (forceRefresh) {
@@ -509,7 +515,8 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         } ?: getAccessToken()
         if (!repoToken.isNullOrBlank()) {
             _uiState.update { it.copy(accessToken = repoToken) }
-            com.clotube.app.ClotubeApp.cachedBearerToken = repoToken
+            val src = if (com.clotube.app.data.ByocConfigManager.isByocConfigured(getApplication())) "BYOC" else "GMS"
+            tokenRepository.syncCachedToken(repoToken, src, System.currentTimeMillis())
             return@withContext repoToken
         }
         ""
@@ -2880,8 +2887,9 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
             // Ensure access token is fetched
             val token = authRepository.getAccessToken().getOrNull()
-            if (token != null) {
-                ClotubeApp.cachedBearerToken = token
+            if (!token.isNullOrBlank()) {
+                val src = if (com.clotube.app.data.ByocConfigManager.isByocConfigured(getApplication())) "BYOC" else "GMS"
+                tokenRepository.syncCachedToken(token, src, System.currentTimeMillis())
                 _uiState.update { it.copy(accessToken = token) }
             }
 

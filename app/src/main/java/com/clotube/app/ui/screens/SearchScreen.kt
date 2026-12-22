@@ -45,10 +45,16 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -58,6 +64,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -91,6 +98,7 @@ import coil.request.ImageRequest
 import com.clotube.app.data.DriveCatalogMatcher
 import com.clotube.app.data.RecentSearchEntry
 import com.clotube.app.data.SearchHistoryManager
+import com.clotube.app.data.TmdbKeyPreferences
 import com.clotube.app.data.WatchlistManager
 import com.clotube.app.data.metadata.GlobalSearchResult
 import com.clotube.app.data.metadata.OnlineMetadataResolver
@@ -113,6 +121,7 @@ import com.clotube.app.ui.theme.TextSecondary
 import com.clotube.app.ui.theme.TextTertiary
 import com.clotube.app.viewmodel.VideoViewModel
 import com.clotube.app.model.toMovie
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class SearchAvailabilityFilter(val label: String) {
@@ -184,7 +193,8 @@ fun SearchScreen(
         driveMovieId: String,
         driveSeriesId: String,
         overview: String
-    ) -> Unit)? = null
+    ) -> Unit)? = null,
+    onOpenTmdbSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -201,6 +211,34 @@ fun SearchScreen(
     val rawQuery by viewModel.searchQuery.collectAsState()
     val isSearchingOnline by viewModel.isSearchingOnline.collectAsState()
     val searchResults by viewModel.globalSearchResults.collectAsState()
+
+    // BYOK TMDB key status & session-scoped recommendation popup state
+    val savedTmdbCred by TmdbKeyPreferences.credentialState.collectAsState()
+    val tmdbDontAskAgain by TmdbKeyPreferences.dontAskState.collectAsState()
+    val tmdbAuthError by TmdbKeyPreferences.authErrorState.collectAsState()
+    val needsTmdbKey = savedTmdbCred.isBlank() || tmdbAuthError != null
+
+    var dismissedThisSession by rememberSaveable { mutableStateOf(false) }
+    var showTmdbPopup by remember { mutableStateOf(false) }
+    var dontAskChecked by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        TmdbKeyPreferences.ensureLoaded(context)
+    }
+
+    LaunchedEffect(rawQuery, needsTmdbKey, dismissedThisSession, tmdbDontAskAgain, tmdbAuthError) {
+        if (needsTmdbKey &&
+            !dismissedThisSession &&
+            (!tmdbDontAskAgain || tmdbAuthError != null) &&
+            rawQuery.trim().length >= 2
+        ) {
+            delay(350L)
+            if (needsTmdbKey && !dismissedThisSession && (!tmdbDontAskAgain || tmdbAuthError != null)) {
+                dontAskChecked = false
+                showTmdbPopup = true
+            }
+        }
+    }
     val vmMovies by viewModel.moviesList.collectAsState()
     val vmSeries by viewModel.seriesList.collectAsState()
     val uiState by viewModel.uiState.collectAsState()
@@ -422,6 +460,13 @@ fun SearchScreen(
                                                 SearchHistoryManager.addSearchQuery(context, rawQuery)
                                             }
                                         }
+                                        if (needsTmdbKey &&
+                                            !dismissedThisSession &&
+                                            (!tmdbDontAskAgain || tmdbAuthError != null)
+                                        ) {
+                                            dontAskChecked = false
+                                            showTmdbPopup = true
+                                        }
                                     }
                                 ),
                                 modifier = Modifier.fillMaxWidth()
@@ -462,6 +507,58 @@ fun SearchScreen(
                     color = AccentBlue,
                     trackColor = Color.Transparent
                 )
+            }
+
+            // Persistent compact inline banner whenever TMDB key is missing or rejected
+            if (needsTmdbKey) {
+                Surface(
+                    onClick = onOpenTmdbSettings,
+                    shape = RoundedCornerShape(10.dp),
+                    color = SurfaceElevated,
+                    border = BorderStroke(0.5.dp, AccentBlue.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = null,
+                                tint = AccentBlue,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = if (tmdbAuthError != null) {
+                                    "TMDB key rejected (401)"
+                                } else {
+                                    "TMDB key not set — limited search results"
+                                },
+                                color = TextSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Add Key →",
+                            color = AccentBlue,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
 
             if (rawQuery.isBlank()) {
@@ -1035,6 +1132,135 @@ fun SearchScreen(
                     viewModel.updateWatchlistStatus(target, newStatus)
                 },
                 onDismiss = { targetForExternalSheet = null }
+            )
+        }
+
+        // C. Obsidian Cinema BYOK TMDB Recommendation Popup
+        if (showTmdbPopup && needsTmdbKey) {
+            val isAuthIssue = tmdbAuthError != null
+            AlertDialog(
+                onDismissRequest = {
+                    showTmdbPopup = false
+                    dismissedThisSession = true
+                    if (!isAuthIssue && dontAskChecked) {
+                        coroutineScope.launch {
+                            TmdbKeyPreferences.setDontAskAgain(context, true)
+                        }
+                    }
+                },
+                icon = {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(SurfaceElevated)
+                            .border(0.5.dp, AccentBlue.copy(alpha = 0.5f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = null,
+                            tint = AccentBlue,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                },
+                title = {
+                    Text(
+                        text = if (isAuthIssue) {
+                            "TMDB Key Needs Attention"
+                        } else {
+                            "Add TMDB Key for Full Search"
+                        },
+                        color = TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = if (isAuthIssue) {
+                                "TMDB rejected your saved key ($tmdbAuthError). Please update or verify your key in Settings for search to work properly."
+                            } else {
+                                "Clotube uses your free personal TMDB API key for accurate worldwide search, ratings, cast portraits, trailers, and recommendations. Without it, search only checks your Google Drive plus limited fallback sources."
+                            },
+                            color = TextSecondary,
+                            fontSize = 13.sp,
+                            lineHeight = 18.5.sp
+                        )
+                        if (!isAuthIssue) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { dontAskChecked = !dontAskChecked }
+                                    .padding(vertical = 2.dp)
+                            ) {
+                                Checkbox(
+                                    checked = dontAskChecked,
+                                    onCheckedChange = { dontAskChecked = it },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = AccentBlue,
+                                        uncheckedColor = TextTertiary,
+                                        checkmarkColor = TextPrimary
+                                    ),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Don't remind me again",
+                                    color = TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showTmdbPopup = false
+                            dismissedThisSession = true
+                            onOpenTmdbSettings()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentBlue,
+                            contentColor = TextPrimary
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = "Add Key in Settings",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            showTmdbPopup = false
+                            dismissedThisSession = true
+                            if (!isAuthIssue && dontAskChecked) {
+                                coroutineScope.launch {
+                                    TmdbKeyPreferences.setDontAskAgain(context, true)
+                                }
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = "Continue Anyway",
+                            color = TextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                },
+                containerColor = SurfaceDefault,
+                shape = RoundedCornerShape(18.dp)
             )
         }
     }

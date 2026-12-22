@@ -6,18 +6,22 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,6 +35,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,7 +51,11 @@ import com.clotube.app.data.AppSettingsState
 import com.clotube.app.data.ByocConfigManager
 import com.clotube.app.data.MetadataDiskCache
 import com.clotube.app.data.PlaybackTrackPreferences
+import com.clotube.app.data.TmdbKeyPreferences
+import com.clotube.app.data.TmdbTestResult
 import com.clotube.app.data.TrackPreferenceState
+import com.clotube.app.data.metadata.GlobalCatalogSearchEngine
+import com.clotube.app.data.metadata.OnlineMetadataResolver
 import com.clotube.app.diagnostics.ClotubeDiagnosticsLogger
 import com.clotube.app.network.ClotubeNetworkMonitor
 import com.clotube.app.ui.components.AppUpdateDialog
@@ -57,6 +67,7 @@ import com.clotube.app.util.triggerNavigationHaptic
 import com.clotube.app.viewmodel.VideoViewModel
 import com.google.api.services.drive.model.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -81,7 +92,8 @@ data class StorageMetrics(
 fun SettingsScreen(
     viewModel: VideoViewModel,
     onNavigateBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    focusTmdb: Boolean = false
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
@@ -109,6 +121,44 @@ fun SettingsScreen(
     var isExportingDiagnostics by remember { mutableStateOf(false) }
 
     val byocConfig by ByocConfigManager.configFlow.collectAsState()
+    val savedTmdbCred by TmdbKeyPreferences.credentialState.collectAsState()
+    val tmdbAuthError by TmdbKeyPreferences.authErrorState.collectAsState()
+
+    val listState = rememberLazyListState()
+    var tmdbHighlightActive by remember { mutableStateOf(false) }
+    var tmdbInputText by remember { mutableStateOf(savedTmdbCred) }
+    var lastSyncedTmdbCred by remember { mutableStateOf(savedTmdbCred) }
+    var tmdbKeyVisible by remember { mutableStateOf(false) }
+    var isTestingTmdbKey by remember { mutableStateOf(false) }
+    var isSavingTmdbKey by remember { mutableStateOf(false) }
+    var tmdbTestResult by remember { mutableStateOf<TmdbTestResult?>(null) }
+
+    LaunchedEffect(Unit) {
+        TmdbKeyPreferences.ensureLoaded(context)
+    }
+
+    LaunchedEffect(savedTmdbCred) {
+        if (tmdbInputText.isBlank() || tmdbInputText == lastSyncedTmdbCred) {
+            tmdbInputText = savedTmdbCred
+            lastSyncedTmdbCred = savedTmdbCred
+        }
+    }
+
+    LaunchedEffect(focusTmdb) {
+        if (focusTmdb) {
+            tmdbHighlightActive = true
+            delay(100L)
+            listState.animateScrollToItem(index = 2)
+            delay(2500L)
+            tmdbHighlightActive = false
+        }
+    }
+
+    val tmdbBorderColor by animateColorAsState(
+        targetValue = if (tmdbHighlightActive) AccentBlue else SurfaceBorder,
+        animationSpec = tween(durationMillis = 450),
+        label = "tmdb_card_highlight_border"
+    )
 
     val appSettings by remember(context) {
         AppSettingsPreferences.settingsFlow(context)
@@ -709,6 +759,7 @@ fun SettingsScreen(
         }
     ) { paddingValues ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues),
@@ -828,6 +879,418 @@ fun SettingsScreen(
                         trailingText = if (byocConfig.isEnabled) "Active" else "Default",
                         onClick = { showByocSheet = true }
                     )
+                }
+            }
+
+            // ========================================================
+            // 1B. TMDB API KEY (BYOK, LOCAL-ONLY)
+            // ========================================================
+            item(key = "settings_tmdb_section") {
+                val sanitizedInput = remember(tmdbInputText) {
+                    TmdbKeyPreferences.sanitizeCredential(tmdbInputText)
+                }
+                val isInputBearer = remember(sanitizedInput) {
+                    sanitizedInput.isNotBlank() && TmdbKeyPreferences.isBearerToken(sanitizedInput)
+                }
+                val isSavedConnected = savedTmdbCred.isNotBlank() && tmdbAuthError == null
+                val savedModeLabel = if (TmdbKeyPreferences.isBearerToken(savedTmdbCred)) "v4" else "v3"
+
+                val statusLabel = when {
+                    tmdbAuthError != null -> "Key Rejected (401)"
+                    isSavedConnected -> "Connected ($savedModeLabel)"
+                    else -> "Not Set"
+                }
+                val statusColor = when {
+                    tmdbAuthError != null -> Color(0xFFEF4444)
+                    isSavedConnected -> Color(0xFF10B981)
+                    else -> TextSecondary
+                }
+                val statusBg = when {
+                    tmdbAuthError != null -> Color(0x1AEF4444)
+                    isSavedConnected -> Color(0x1A10B981)
+                    else -> SurfaceElevated
+                }
+                val statusBorder = when {
+                    tmdbAuthError != null -> Color(0x44EF4444)
+                    isSavedConnected -> Color(0x3310B981)
+                    else -> SurfaceBorder
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceDefault),
+                    border = BorderStroke(if (tmdbHighlightActive) 1.5.dp else 1.dp, tmdbBorderColor)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(SurfaceElevated)
+                                        .border(0.5.dp, SurfaceBorder, RoundedCornerShape(10.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Key,
+                                        contentDescription = null,
+                                        tint = AccentBlue,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "TMDB API Key",
+                                    color = TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.width(8.dp))
+
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = statusBg,
+                                border = BorderStroke(0.5.dp, statusBorder)
+                            ) {
+                                Text(
+                                    text = statusLabel,
+                                    color = statusColor,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Text(
+                            text = "Required for full global search, ratings, cast photos, genres, and recommendations. Stored locally on this device only (never synced to Drive).",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp
+                        )
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        OutlinedTextField(
+                            value = tmdbInputText,
+                            onValueChange = {
+                                tmdbInputText = it
+                                tmdbTestResult = null
+                            },
+                            singleLine = true,
+                            placeholder = {
+                                Text(
+                                    text = "Paste v3 API Key or v4 Bearer Token",
+                                    color = TextTertiary,
+                                    fontSize = 12.5.sp
+                                )
+                            },
+                            visualTransformation = if (tmdbKeyVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { tmdbKeyVisible = !tmdbKeyVisible }) {
+                                    Icon(
+                                        imageVector = if (tmdbKeyVisible) {
+                                            Icons.Rounded.VisibilityOff
+                                        } else {
+                                            Icons.Rounded.Visibility
+                                        },
+                                        contentDescription = if (tmdbKeyVisible) "Hide key" else "Show key",
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = AccentBlue,
+                                unfocusedBorderColor = SurfaceBorder,
+                                focusedContainerColor = SurfaceElevated,
+                                unfocusedContainerColor = SurfaceElevated,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary,
+                                cursorColor = AccentBlue
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        if (sanitizedInput.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = if (isInputBearer) {
+                                    "Detected: v4 Bearer Token"
+                                } else {
+                                    "Detected: v3 API Key"
+                                },
+                                color = AccentBlue,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        if (tmdbAuthError != null && tmdbTestResult == null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0x1AEF4444),
+                                border = BorderStroke(0.5.dp, Color(0x44EF4444)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = Color(0xFFEF4444),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Last TMDB error: $tmdbAuthError",
+                                        color = Color(0xFFFCA5A5),
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 15.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        tmdbTestResult?.let { result ->
+                            Spacer(modifier = Modifier.height(8.dp))
+                            val bannerColor = if (result.isSuccess) Color(0xFF10B981) else Color(0xFFEF4444)
+                            val bannerBg = if (result.isSuccess) Color(0x1A10B981) else Color(0x1AEF4444)
+                            val bannerBorder = if (result.isSuccess) Color(0x3310B981) else Color(0x44EF4444)
+                            val bannerText = if (result.isSuccess) Color(0xFF6EE7B7) else Color(0xFFFCA5A5)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = bannerBg,
+                                border = BorderStroke(0.5.dp, bannerBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (result.isSuccess) {
+                                            Icons.Rounded.CheckCircle
+                                        } else {
+                                            Icons.Rounded.ErrorOutline
+                                        },
+                                        contentDescription = null,
+                                        tint = bannerColor,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = result.message,
+                                        color = bannerText,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 15.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    val cleaned = TmdbKeyPreferences.sanitizeCredential(tmdbInputText)
+                                    if (cleaned.isBlank()) {
+                                        Toast.makeText(
+                                            context,
+                                            "Enter a TMDB API Key or Bearer Token",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        return@Button
+                                    }
+                                    coroutineScope.launch {
+                                        isSavingTmdbKey = true
+                                        TmdbKeyPreferences.saveCredential(context, cleaned)
+                                        tmdbInputText = cleaned
+                                        lastSyncedTmdbCred = cleaned
+                                        GlobalCatalogSearchEngine.invalidateDiscoverCache()
+                                        OnlineMetadataResolver.clearCache()
+                                        isSavingTmdbKey = false
+                                        Toast.makeText(
+                                            context,
+                                            "TMDB key saved locally",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                enabled = !isSavingTmdbKey && sanitizedInput.isNotBlank(),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentBlue,
+                                    contentColor = TextPrimary,
+                                    disabledContainerColor = SurfaceElevated,
+                                    disabledContentColor = TextTertiary
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier.height(38.dp)
+                            ) {
+                                Text(
+                                    text = if (isSavingTmdbKey) "Saving..." else "Save Key",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    coroutineScope.launch {
+                                        isTestingTmdbKey = true
+                                        tmdbTestResult = null
+                                        val res = TmdbKeyPreferences.testCredential(tmdbInputText)
+                                        tmdbTestResult = res
+                                        if (res.isSuccess &&
+                                            TmdbKeyPreferences.sanitizeCredential(tmdbInputText) == savedTmdbCred
+                                        ) {
+                                            TmdbKeyPreferences.clearAuthError()
+                                        }
+                                        isTestingTmdbKey = false
+                                    }
+                                },
+                                enabled = !isTestingTmdbKey && sanitizedInput.isNotBlank(),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = SurfaceElevated,
+                                    contentColor = AccentPrimary,
+                                    disabledContentColor = TextTertiary
+                                ),
+                                border = BorderStroke(0.5.dp, SurfaceBorder),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier.height(38.dp)
+                            ) {
+                                if (isTestingTmdbKey) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = AccentBlue
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = if (isTestingTmdbKey) "Testing..." else "Test Key",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+
+                            if (savedTmdbCred.isNotBlank()) {
+                                Spacer(modifier = Modifier.weight(1f))
+                                TextButton(
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            TmdbKeyPreferences.clearCredential(context)
+                                            tmdbInputText = ""
+                                            lastSyncedTmdbCred = ""
+                                            tmdbTestResult = null
+                                            GlobalCatalogSearchEngine.invalidateDiscoverCache()
+                                            OnlineMetadataResolver.clearCache()
+                                            Toast.makeText(
+                                                context,
+                                                "TMDB key removed",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    modifier = Modifier.height(38.dp)
+                                ) {
+                                    Text(
+                                        text = "Clear",
+                                        color = Color(0xFFEF4444),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(thickness = 0.5.dp, color = SurfaceBorder)
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    runCatching {
+                                        uriHandler.openUri("https://www.themoviedb.org/settings/api")
+                                    }
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Get a free TMDB API Key",
+                                color = AccentBlue,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = "Open TMDB API Settings",
+                                tint = AccentBlue,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        Text(
+                            text = "Free for personal non-commercial use (attribution required). TMDB registration works best on a desktop browser — verify your email first.",
+                            color = TextTertiary,
+                            fontSize = 11.sp,
+                            lineHeight = 14.5.sp
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Text(
+                            text = "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                            color = TextTertiary,
+                            fontSize = 10.5.sp,
+                            lineHeight = 14.sp
+                        )
+                    }
                 }
             }
 

@@ -305,7 +305,8 @@ fun HomeScreen(
         driveSeriesId: String
     ) -> Unit)? = null,
     highlightedWatchlistEntryId: String? = null,
-    onWatchlistHighlightConsumed: (() -> Unit)? = null
+    onWatchlistHighlightConsumed: (() -> Unit)? = null,
+    onOpenTmdbSettings: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val heroState by viewModel.heroSlotState.collectAsState()
@@ -1261,6 +1262,7 @@ fun HomeScreen(
                     onOpenSearch = {
                         onOpenSearch?.invoke()
                     },
+                    onOpenTmdbSettings = onOpenTmdbSettings,
                     onOpenTitleDetail = { result ->
                         if (onOpenDiscoverTitleDetail != null) {
                             onOpenDiscoverTitleDetail(result)

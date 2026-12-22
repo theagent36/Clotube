@@ -37,6 +37,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
@@ -82,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.clotube.app.data.TmdbKeyPreferences
 import com.clotube.app.data.WatchlistManager
 import com.clotube.app.data.metadata.DiscoverFeedsBundle
 import com.clotube.app.data.metadata.DiscoverGenreCapsule
@@ -155,6 +158,79 @@ private fun GlobalSearchResult.isExcludedByWatchlist(
 }
 
 /**
+ * Compact, dismissible Obsidian Cinema reminder banner prompting the user to add or fix
+ * their personal BYOK TMDB API key in Settings. Non-blocking replacement for modal popups.
+ */
+@Composable
+fun TmdbKeyHintBanner(
+    isAuthError: Boolean,
+    authErrorMessage: String?,
+    compactContextText: String,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val borderColor = if (isAuthError) Color(0x66F59E0B) else AccentBlue.copy(alpha = 0.45f)
+    val iconTint = if (isAuthError) Color(0xFFF59E0B) else AccentBlue
+    val messageText = if (isAuthError) {
+        "TMDB key rejected (${authErrorMessage?.ifBlank { "401" } ?: "401"})"
+    } else {
+        compactContextText
+    }
+    val actionLabel = if (isAuthError) "Fix Key →" else "Add Key →"
+
+    Surface(
+        onClick = onOpenSettings,
+        shape = RoundedCornerShape(10.dp),
+        color = SurfaceElevated,
+        border = BorderStroke(0.5.dp, borderColor),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Key,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = messageText,
+                color = if (isAuthError) TextPrimary else TextSecondary,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = actionLabel,
+                color = AccentBlue,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(24.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss TMDB reminder",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
  * Global OTT Discover hub featuring top Search bar pill, Genre Filter Capsules,
  * 4 distinct curated horizontal carousels (Popular Movies, Top Rated Movies, Popular Series,
  * Top Rated Series), Drive availability badges, reactive Watchlist exclusion, and paginated drill-downs.
@@ -168,12 +244,17 @@ fun DiscoverScreen(
     onOpenViewAll: (feedKey: String, title: String, genreId: Int?) -> Unit,
     modifier: Modifier = Modifier,
     onOpenSearch: () -> Unit = {},
-    onOpenTitleDetail: ((GlobalSearchResult) -> Unit)? = null
+    onOpenTitleDetail: ((GlobalSearchResult) -> Unit)? = null,
+    onOpenTmdbSettings: () -> Unit = {}
 ) {
     val coroutineScope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val driveMovies by viewModel.moviesList.collectAsState()
     val driveSeries by viewModel.seriesList.collectAsState()
+    val savedCred by TmdbKeyPreferences.credentialState.collectAsState()
+    val authError by TmdbKeyPreferences.authErrorState.collectAsState()
+    val needsTmdbKey = savedCred.isBlank() || authError != null
+    var isBannerDismissed by rememberSaveable(authError) { mutableStateOf(false) }
     val revision = WatchlistManager.watchlistRevision
     val exclusionKeys = remember(revision) { buildWatchlistExclusionKeys() }
 
@@ -425,6 +506,22 @@ fun DiscoverScreen(
                             selectedGenreLabel = capsule.label
                         }
                     )
+                }
+
+                // Non-blocking BYOK TMDB reminder banner
+                if (needsTmdbKey && !isBannerDismissed) {
+                    item(key = "discover_tmdb_key_banner") {
+                        TmdbKeyHintBanner(
+                            isAuthError = authError != null,
+                            authErrorMessage = authError,
+                            compactContextText = "Add a free TMDB key for full catalog & genre feeds",
+                            onOpenSettings = onOpenTmdbSettings,
+                            onDismiss = { isBannerDismissed = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                        )
+                    }
                 }
 
                 if (isLoading && ((selectedGenre.label == "All" && feedsBundle == null) ||

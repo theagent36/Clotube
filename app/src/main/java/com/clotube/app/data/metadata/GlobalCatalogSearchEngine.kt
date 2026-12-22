@@ -88,7 +88,6 @@ data class DiscoverFeedsBundle(
 object GlobalCatalogSearchEngine {
 
     private const val TAG = "GlobalSearchEngine"
-    private const val TMDB_API_KEY = "84148a68b492c79f33269f8323e0702e"
     private const val PROVIDER_TIMEOUT_MS = 3800L
     private const val QUERY_CACHE_MAX_ENTRIES = 120
     private const val CAST_CACHE_MAX_ENTRIES = 1500
@@ -871,29 +870,29 @@ object GlobalCatalogSearchEngine {
         page: Int,
         genreFilter: List<Int>
     ): List<ScoredCandidate> {
-        val url = "https://api.themoviedb.org/3/search/$type?api_key=$TMDB_API_KEY&query=$encodedQuery&include_adult=false&language=en-US&page=$page"
-        return parseTmdbArrayResponse(url, isTv = (type == "tv"), genreFilter = genreFilter)
+        val path = "/search/$type?query=$encodedQuery&include_adult=false&language=en-US&page=$page"
+        return parseTmdbArrayResponse(path, isTv = (type == "tv"), genreFilter = genreFilter)
     }
 
     private fun fetchTmdbDiscover(type: String, genreCsv: String): List<ScoredCandidate> {
         val genreParam = if (genreCsv.isNotBlank()) "&with_genres=$genreCsv" else ""
-        val url = "https://api.themoviedb.org/3/discover/$type?api_key=$TMDB_API_KEY&language=en-US&sort_by=popularity.desc&include_adult=false&vote_count.gte=50$genreParam&page=1"
-        return parseTmdbArrayResponse(url, isTv = (type == "tv"), genreFilter = emptyList())
+        val path = "/discover/$type?language=en-US&sort_by=popularity.desc&include_adult=false&vote_count.gte=50$genreParam&page=1"
+        return parseTmdbArrayResponse(path, isTv = (type == "tv"), genreFilter = emptyList())
     }
 
     private fun fetchTmdbTopCollectionParts(encodedQuery: String): List<ScoredCandidate> {
         val out = mutableListOf<ScoredCandidate>()
         try {
-            val searchUrl = "https://api.themoviedb.org/3/search/collection?api_key=$TMDB_API_KEY&query=$encodedQuery&language=en-US&page=1"
-            val body = executeGet(searchUrl) ?: return emptyList()
+            val searchPath = "/search/collection?query=$encodedQuery&language=en-US&page=1"
+            val body = OnlineMetadataResolver.executeTmdbGet(searchPath) ?: return emptyList()
             val results = JSONObject(body).optJSONArray("results") ?: return emptyList()
             if (results.length() == 0) return emptyList()
 
             val colId = results.optJSONObject(0)?.optLong("id", -1L) ?: -1L
             if (colId <= 0L) return emptyList()
 
-            val detailUrl = "https://api.themoviedb.org/3/collection/$colId?api_key=$TMDB_API_KEY&language=en-US"
-            val detailBody = executeGet(detailUrl) ?: return emptyList()
+            val detailPath = "/collection/$colId?language=en-US"
+            val detailBody = OnlineMetadataResolver.executeTmdbGet(detailPath) ?: return emptyList()
             val parts = JSONObject(detailBody).optJSONArray("parts") ?: return emptyList()
             for (i in 0 until parts.length()) {
                 val part = parts.optJSONObject(i) ?: continue
@@ -912,8 +911,8 @@ object GlobalCatalogSearchEngine {
         val out = mutableListOf<ScoredCandidate>()
         var personName: String? = null
         try {
-            val searchUrl = "https://api.themoviedb.org/3/search/person?api_key=$TMDB_API_KEY&query=$encodedQuery&include_adult=false&language=en-US&page=1"
-            val body = executeGet(searchUrl) ?: return emptyList<ScoredCandidate>() to null
+            val searchPath = "/search/person?query=$encodedQuery&include_adult=false&language=en-US&page=1"
+            val body = OnlineMetadataResolver.executeTmdbGet(searchPath) ?: return emptyList<ScoredCandidate>() to null
             val results = JSONObject(body).optJSONArray("results") ?: return emptyList<ScoredCandidate>() to null
             if (results.length() == 0) return emptyList<ScoredCandidate>() to null
 
@@ -922,8 +921,8 @@ object GlobalCatalogSearchEngine {
             personName = topPerson.optString("name").trim().ifBlank { null }
             if (personId <= 0L || personName == null) return emptyList<ScoredCandidate>() to personName
 
-            val creditsUrl = "https://api.themoviedb.org/3/person/$personId/combined_credits?api_key=$TMDB_API_KEY&language=en-US"
-            val creditsBody = executeGet(creditsUrl) ?: return emptyList<ScoredCandidate>() to personName
+            val creditsPath = "/person/$personId/combined_credits?language=en-US"
+            val creditsBody = OnlineMetadataResolver.executeTmdbGet(creditsPath) ?: return emptyList<ScoredCandidate>() to personName
             val creditsJson = JSONObject(creditsBody)
 
             val knownDept = topPerson.optString("known_for_department", "")
@@ -995,13 +994,13 @@ object GlobalCatalogSearchEngine {
     }
 
     private fun parseTmdbArrayResponse(
-        url: String,
+        pathAndQuery: String,
         isTv: Boolean,
         genreFilter: List<Int>
     ): List<ScoredCandidate> {
         val out = mutableListOf<ScoredCandidate>()
         try {
-            val body = executeGet(url) ?: return emptyList()
+            val body = OnlineMetadataResolver.executeTmdbGet(pathAndQuery) ?: return emptyList()
             val results = JSONObject(body).optJSONArray("results") ?: return emptyList()
             val unfiltered = mutableListOf<ScoredCandidate>()
             for (i in 0 until results.length()) {
@@ -2001,30 +2000,30 @@ object GlobalCatalogSearchEngine {
             effectiveFeedKey == "top_rated_series" ||
             effectiveFeedKey == "genre_series"
 
-        val tmdbUrl = when (effectiveFeedKey) {
+        val tmdbPath = when (effectiveFeedKey) {
             "popular_movies" ->
-                "https://api.themoviedb.org/3/movie/popular?api_key=$TMDB_API_KEY&language=en-US&page=$safePage"
+                "/movie/popular?language=en-US&page=$safePage"
             "top_rated_movies" ->
-                "https://api.themoviedb.org/3/movie/top_rated?api_key=$TMDB_API_KEY&language=en-US&page=$safePage"
+                "/movie/top_rated?language=en-US&page=$safePage"
             "popular_series" ->
-                "https://api.themoviedb.org/3/tv/popular?api_key=$TMDB_API_KEY&language=en-US&page=$safePage"
+                "/tv/popular?language=en-US&page=$safePage"
             "top_rated_series" ->
-                "https://api.themoviedb.org/3/tv/top_rated?api_key=$TMDB_API_KEY&language=en-US&page=$safePage"
+                "/tv/top_rated?language=en-US&page=$safePage"
             "genre_movies" -> {
                 val gParam = genreId?.let { "&with_genres=$it" }.orEmpty()
-                "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&language=en-US&sort_by=popularity.desc&include_adult=false&vote_count.gte=40$gParam&page=$safePage"
+                "/discover/movie?language=en-US&sort_by=popularity.desc&include_adult=false&vote_count.gte=40$gParam&page=$safePage"
             }
             "genre_series" -> {
                 val gParam = genreId?.let { "&with_genres=$it" }.orEmpty()
-                "https://api.themoviedb.org/3/discover/tv?api_key=$TMDB_API_KEY&language=en-US&sort_by=popularity.desc&include_adult=false&vote_count.gte=30$gParam&page=$safePage"
+                "/discover/tv?language=en-US&sort_by=popularity.desc&include_adult=false&vote_count.gte=30$gParam&page=$safePage"
             }
             else ->
-                "https://api.themoviedb.org/3/movie/popular?api_key=$TMDB_API_KEY&language=en-US&page=$safePage"
+                "/movie/popular?language=en-US&page=$safePage"
         }
 
         var providerUsed = "tmdb"
-        val tmdbHits = withTimeoutOrNull(2800L) {
-            parseTmdbArrayResponse(tmdbUrl, isTv = isTv, genreFilter = emptyList())
+        val tmdbHits = withTimeoutOrNull(5000L) {
+            parseTmdbArrayResponse(tmdbPath, isTv = isTv, genreFilter = emptyList())
                 .map { it.result }
         }.orEmpty()
 
@@ -2061,9 +2060,9 @@ object GlobalCatalogSearchEngine {
                         sortedRated
                     } else {
                         providerUsed = "tmdb_discover_top_rated"
-                        val discoverTopUrl =
-                            "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&language=en-US&sort_by=vote_average.desc&vote_count.gte=500&page=$safePage"
-                        parseTmdbArrayResponse(discoverTopUrl, isTv = false, genreFilter = emptyList())
+                        val discoverTopPath =
+                            "/discover/movie?language=en-US&sort_by=vote_average.desc&vote_count.gte=500&page=$safePage"
+                        parseTmdbArrayResponse(discoverTopPath, isTv = false, genreFilter = emptyList())
                             .map { it.result }
                     }
                 }

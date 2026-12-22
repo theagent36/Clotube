@@ -187,8 +187,10 @@ import com.clotube.app.media.BluetoothAudioKeepAlive
 import com.clotube.app.media.ClotubeAudioFocusManager
 import com.clotube.app.media.ClotubeMedia3Factory
 import com.clotube.app.media.ClotubeMediaSessionManager
+import com.clotube.app.media.DriveBlockCache
 import com.clotube.app.media.NetworkMonitor
 import com.clotube.app.media.PipPlaybackController
+import com.clotube.app.media.StreamHttpDiagnostics
 import com.clotube.app.model.Episode
 import com.clotube.app.model.ExternalSubtitleTrack
 import com.clotube.app.player.DriveMediaSourceFactory
@@ -211,10 +213,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 // Media3 C track type / index constants (avoids shadowing by local androidx.media3.common.C stub)
@@ -394,16 +398,91 @@ private fun extractMedia3Tracks(tracks: Tracks, trackType: Int): List<Media3Trac
     return result
 }
 
+private const val BINGE_WATCHDOG_TAG = "ClotubeBingeWatchdog"
+private const val TOKEN_MAX_AGE_FOR_LOAD_MS = 45 * 60_000L
+private const val TOKEN_MAX_AGE_FOR_STALL_REFRESH_MS = 35 * 60_000L
+private const val INITIAL_STALL_TIMEOUT_MS = 15_000L
+private const val MID_PLAYBACK_STALL_TIMEOUT_MS = 15_000L
+private const val WATCHDOG_POLL_INTERVAL_MS = 1_000L
+private const val BUFFER_GROWTH_PROGRESS_MS = 500L
+private const val CONTINUOUS_PROGRESS_RESET_MS = 10_000L
+private const val MAX_STALL_ATTEMPTS = 3
+
+@androidx.annotation.Keep
 private class EpisodeFallbackState {
     var usedExtractorFallback by mutableStateOf(false)
     var usedDecoderFallback by mutableStateOf(false)
     var usedAuthRetry by mutableStateOf(false)
+    var usedLengthOverrideFallback by mutableStateOf(false)
+    var disableLengthOverride by mutableStateOf(false)
 
     fun reset() {
         usedExtractorFallback = false
         usedDecoderFallback = false
         usedAuthRetry = false
+        usedLengthOverrideFallback = false
+        disableLengthOverride = false
     }
+}
+
+private fun isTokenMissingOrStale(maxAgeMs: Long = TOKEN_MAX_AGE_FOR_LOAD_MS): Boolean {
+    val cached = ClotubeApp.cachedBearerToken
+    if (cached.isNullOrBlank()) return true
+    val ts = ClotubeApp.cachedBearerTokenTimestampMs
+    if (ts <= 0L) return true
+    return (System.currentTimeMillis() - ts) >= maxAgeMs
+}
+
+private suspend fun ensureFreshDriveToken(
+    provider: TokenRefreshProvider,
+    maxAgeMs: Long = TOKEN_MAX_AGE_FOR_LOAD_MS
+): String? {
+    val cached = ClotubeApp.cachedBearerToken
+    val ts = ClotubeApp.cachedBearerTokenTimestampMs
+    val ageMs = if (ts > 0L) System.currentTimeMillis() - ts else Long.MAX_VALUE
+    if (!cached.isNullOrBlank() && ageMs < maxAgeMs) {
+        return cached
+    }
+    val forceRefresh = !cached.isNullOrBlank() && ageMs >= maxAgeMs
+    val resolved = provider.getValidAccessToken(forceRefresh)?.takeIf { it.isNotBlank() }
+    if (resolved != null) {
+        val resolvedTs = ClotubeApp.cachedBearerTokenTimestampMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val resolvedSrc = ClotubeApp.cachedBearerTokenSource.takeIf { it != "NONE" } ?: "GMS"
+        ClotubeApp.updateCachedBearerToken(resolved, resolvedSrc, resolvedTs)
+    }
+    return resolved
+}
+
+private fun buildStreamOkHttpClientForPlayer(
+    viewModel: VideoViewModel,
+    diagnostics: StreamHttpDiagnostics
+): OkHttpClient {
+    return ClotubeMedia3Factory.buildStreamOkHttpClient(
+        tokenProvider = {
+            val cached = ClotubeApp.cachedBearerToken
+            val ts = ClotubeApp.cachedBearerTokenTimestampMs
+            val ageMs = if (ts > 0L) System.currentTimeMillis() - ts else Long.MAX_VALUE
+            if (!cached.isNullOrBlank() && ageMs < TOKEN_MAX_AGE_FOR_LOAD_MS) {
+                cached
+            } else {
+                // Executes exclusively on OkHttp's background dispatcher thread, never on Main UI thread.
+                runBlocking(Dispatchers.IO) {
+                    ensureFreshDriveToken(viewModel.tokenRefreshProvider, TOKEN_MAX_AGE_FOR_LOAD_MS)
+                }
+            }
+        },
+        onTokenExpired = {
+            // Executes exclusively on OkHttp's background dispatcher thread, never on Main UI thread.
+            runBlocking(Dispatchers.IO) {
+                viewModel.tokenRefreshProvider.refreshAccessToken()?.takeIf { it.isNotBlank() }?.also { fresh ->
+                    val ts = ClotubeApp.cachedBearerTokenTimestampMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    val src = ClotubeApp.cachedBearerTokenSource.takeIf { it != "NONE" } ?: "GMS"
+                    ClotubeApp.updateCachedBearerToken(fresh, src, ts)
+                }
+            }
+        },
+        diagnostics = diagnostics
+    )
 }
 
 private fun ExoPlayer.safePositionMs(): Long {
@@ -426,11 +505,7 @@ private fun buildConfiguredExoPlayer(
     context: Context,
     renderersFactory: NextRenderersFactory
 ): ExoPlayer {
-    val bufferDepthMs = runCatching {
-        runBlocking(Dispatchers.IO) {
-            AppSettingsPreferences.getSnapshot(context).bufferDepthMs
-        }
-    }.getOrDefault(AppSettingsState().bufferDepthMs)
+    val bufferDepthMs = AppSettingsPreferences.cachedBufferDepthMs
     val bufferForPlaybackMs = bufferDepthMs.coerceIn(1_000, 10_000)
     val bufferForPlaybackAfterRebufferMs = (bufferForPlaybackMs * 2).coerceIn(2_000, 15_000)
     val minBufferMs = maxOf(15_000, bufferForPlaybackMs * 4)
@@ -499,28 +574,13 @@ fun ClotubeVideoPlayer(
             }
         }
 
-        val okHttpClient = remember(viewModel) {
-            ClotubeMedia3Factory.buildStreamOkHttpClient(
-                tokenProvider = {
-                    ClotubeApp.cachedBearerToken?.takeIf { it.isNotBlank() }
-                        ?: runBlocking(Dispatchers.IO) {
-                            viewModel.tokenRefreshProvider.getValidAccessToken(false)
-                        }?.also { if (it.isNotBlank()) ClotubeApp.cachedBearerToken = it }
-                },
-                onTokenExpired = {
-                    runBlocking(Dispatchers.IO) {
-                        viewModel.tokenRefreshProvider.refreshAccessToken()
-                    }?.also { if (it.isNotBlank()) ClotubeApp.cachedBearerToken = it }
-                }
-            )
+        val streamDiagnostics = remember(viewModel) { StreamHttpDiagnostics() }
+        val overrideFileSizeLength = remember(viewModel) { AtomicBoolean(true) }
+        val okHttpClient = remember(viewModel, streamDiagnostics) {
+            buildStreamOkHttpClientForPlayer(viewModel, streamDiagnostics)
         }
-        val dataSourceFactory = remember(movieContext, okHttpClient) {
-            ClotubeMedia3Factory.buildDriveDataSourceFactory(
-                context = movieContext,
-                okHttpClient = okHttpClient,
-                fileSizeLookup = { fileId -> fileSizeMap[fileId]?.takeIf { it > 0L } },
-                simpleCache = null
-            )
+        val fileSizeLookup: (String) -> Long? = remember {
+            { fileId -> fileSizeMap[fileId]?.takeIf { it > 0L } }
         }
         val decoderManager = remember { DecoderManager() }
         val exoPlayer = remember(movieContext) {
@@ -533,6 +593,33 @@ fun ClotubeVideoPlayer(
             ).also { player ->
                 decoderManager.attach(player)
             }
+        }
+        val blockCache = remember(exoPlayer) { DriveBlockCache() }
+        val dataSourceFactory = remember(movieContext, okHttpClient, overrideFileSizeLength, blockCache) {
+            ClotubeMedia3Factory.buildDriveDataSourceFactory(
+                context = movieContext,
+                okHttpClient = okHttpClient,
+                fileSizeLookup = fileSizeLookup,
+                simpleCache = null,
+                bypassCache = false,
+                overrideFileSizeLength = { overrideFileSizeLength.get() },
+                blockCache = blockCache,
+                bypassBlockCache = false,
+                diagnostics = streamDiagnostics
+            )
+        }
+        val bypassBlockCacheDataSourceFactory = remember(movieContext, okHttpClient, overrideFileSizeLength) {
+            ClotubeMedia3Factory.buildDriveDataSourceFactory(
+                context = movieContext,
+                okHttpClient = okHttpClient,
+                fileSizeLookup = fileSizeLookup,
+                simpleCache = null,
+                bypassCache = true,
+                overrideFileSizeLength = { overrideFileSizeLength.get() },
+                blockCache = null,
+                bypassBlockCache = true,
+                diagnostics = streamDiagnostics
+            )
         }
 
         var movieLastValidPosMs by remember(movie.id) { mutableLongStateOf(startPositionMs.coerceAtLeast(0L)) }
@@ -625,7 +712,14 @@ fun ClotubeVideoPlayer(
                 player = exoPlayer,
                 decoderManager = decoderManager,
                 dataSourceFactory = dataSourceFactory,
-                tokenRefreshProvider = viewModel.tokenRefreshProvider
+                tokenRefreshProvider = viewModel.tokenRefreshProvider,
+                okHttpClient = okHttpClient,
+                ownsOkHttpClient = true,
+                streamDiagnostics = streamDiagnostics,
+                fileSizeLookup = fileSizeLookup,
+                overrideFileSizeLengthFlag = overrideFileSizeLength,
+                bypassCacheDataSourceFactory = bypassBlockCacheDataSourceFactory,
+                blockCache = blockCache
             ),
             config = ClotubeMedia3ItemConfig(
                 mediaId = movie.id,
@@ -644,11 +738,7 @@ fun ClotubeVideoPlayer(
                     val uri = if (localFile != null) {
                         Uri.fromFile(localFile)
                     } else {
-                        if (ClotubeApp.cachedBearerToken.isNullOrBlank()) {
-                            viewModel.tokenRefreshProvider.getValidAccessToken(false)
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { ClotubeApp.cachedBearerToken = it }
-                        }
+                        ensureFreshDriveToken(viewModel.tokenRefreshProvider, TOKEN_MAX_AGE_FOR_LOAD_MS)
                         DriveMediaSourceFactory.buildDriveStreamUri(movie.id)
                     }
                     val shouldResume = AppSettingsPreferences.getSnapshot(movieContext).resumePlayback
@@ -806,28 +896,13 @@ fun ClotubeVideoPlayer(
         }
     }
 
-    val okHttpClient = remember(viewModel) {
-        ClotubeMedia3Factory.buildStreamOkHttpClient(
-            tokenProvider = {
-                ClotubeApp.cachedBearerToken?.takeIf { it.isNotBlank() }
-                    ?: runBlocking(Dispatchers.IO) {
-                        viewModel.tokenRefreshProvider.getValidAccessToken(false)
-                    }?.also { if (it.isNotBlank()) ClotubeApp.cachedBearerToken = it }
-            },
-            onTokenExpired = {
-                runBlocking(Dispatchers.IO) {
-                    viewModel.tokenRefreshProvider.refreshAccessToken()
-                }?.also { if (it.isNotBlank()) ClotubeApp.cachedBearerToken = it }
-            }
-        )
+    val streamDiagnostics = remember(viewModel) { StreamHttpDiagnostics() }
+    val overrideFileSizeLength = remember(viewModel) { AtomicBoolean(true) }
+    val okHttpClient = remember(viewModel, streamDiagnostics) {
+        buildStreamOkHttpClientForPlayer(viewModel, streamDiagnostics)
     }
-    val dataSourceFactory = remember(appContext, okHttpClient) {
-        ClotubeMedia3Factory.buildDriveDataSourceFactory(
-            context = appContext,
-            okHttpClient = okHttpClient,
-            fileSizeLookup = { fileId -> fileSizeMap[fileId]?.takeIf { it > 0L } },
-            simpleCache = null
-        )
+    val fileSizeLookup: (String) -> Long? = remember {
+        { fileId -> fileSizeMap[fileId]?.takeIf { it > 0L } }
     }
     val decoderManager = remember { DecoderManager() }
     val exoPlayer = remember(appContext) {
@@ -840,6 +915,33 @@ fun ClotubeVideoPlayer(
         ).also { player ->
             decoderManager.attach(player)
         }
+    }
+    val blockCache = remember(exoPlayer) { DriveBlockCache() }
+    val dataSourceFactory = remember(appContext, okHttpClient, overrideFileSizeLength, blockCache) {
+        ClotubeMedia3Factory.buildDriveDataSourceFactory(
+            context = appContext,
+            okHttpClient = okHttpClient,
+            fileSizeLookup = fileSizeLookup,
+            simpleCache = null,
+            bypassCache = false,
+            overrideFileSizeLength = { overrideFileSizeLength.get() },
+            blockCache = blockCache,
+            bypassBlockCache = false,
+            diagnostics = streamDiagnostics
+        )
+    }
+    val bypassBlockCacheDataSourceFactory = remember(appContext, okHttpClient, overrideFileSizeLength) {
+        ClotubeMedia3Factory.buildDriveDataSourceFactory(
+            context = appContext,
+            okHttpClient = okHttpClient,
+            fileSizeLookup = fileSizeLookup,
+            simpleCache = null,
+            bypassCache = true,
+            overrideFileSizeLength = { overrideFileSizeLength.get() },
+            blockCache = null,
+            bypassBlockCache = true,
+            diagnostics = streamDiagnostics
+        )
     }
 
     fun saveEpisodeProgressIfNeeded(targetEpisode: Episode, seriesIdForSave: String) {
@@ -993,7 +1095,14 @@ fun ClotubeVideoPlayer(
             player = exoPlayer,
             decoderManager = decoderManager,
             dataSourceFactory = dataSourceFactory,
-            tokenRefreshProvider = viewModel.tokenRefreshProvider
+            tokenRefreshProvider = viewModel.tokenRefreshProvider,
+            okHttpClient = okHttpClient,
+            ownsOkHttpClient = true,
+            streamDiagnostics = streamDiagnostics,
+            fileSizeLookup = fileSizeLookup,
+            overrideFileSizeLengthFlag = overrideFileSizeLength,
+            bypassCacheDataSourceFactory = bypassBlockCacheDataSourceFactory,
+            blockCache = blockCache
         ),
         config = ClotubeMedia3ItemConfig(
             mediaId = episode.id,
@@ -1015,11 +1124,7 @@ fun ClotubeVideoPlayer(
                     Log.i(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "Playing OFFLINE file: ${offlineFile.absolutePath} (${offlineFile.length()} bytes)")
                     Uri.fromFile(offlineFile)
                 } else {
-                    if (ClotubeApp.cachedBearerToken.isNullOrBlank()) {
-                        viewModel.tokenRefreshProvider.getValidAccessToken(false)
-                            ?.takeIf { it.isNotBlank() }
-                            ?.let { ClotubeApp.cachedBearerToken = it }
-                    }
+                    ensureFreshDriveToken(viewModel.tokenRefreshProvider, TOKEN_MAX_AGE_FOR_LOAD_MS)
                     val driveUri = DriveMediaSourceFactory.buildDriveStreamUri(targetEp.id)
                     Log.i(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "Playing Drive stream: $driveUri")
                     driveUri
@@ -1075,11 +1180,19 @@ fun ClotubeVideoPlayer(
     )
 }
 
+@androidx.annotation.Keep
 private data class ClotubeMedia3Engine(
     val player: ExoPlayer,
     val decoderManager: DecoderManager,
     val dataSourceFactory: DataSource.Factory,
-    val tokenRefreshProvider: TokenRefreshProvider? = null
+    val tokenRefreshProvider: TokenRefreshProvider? = null,
+    val okHttpClient: OkHttpClient? = null,
+    val ownsOkHttpClient: Boolean = false,
+    val streamDiagnostics: StreamHttpDiagnostics? = null,
+    val fileSizeLookup: ((String) -> Long?)? = null,
+    val overrideFileSizeLengthFlag: AtomicBoolean? = null,
+    val bypassCacheDataSourceFactory: DataSource.Factory? = null,
+    val blockCache: DriveBlockCache? = null
 )
 
 private data class ClotubeMedia3ItemConfig(
@@ -1326,8 +1439,16 @@ private fun ClotubeMedia3Player(
     var isReconnecting by remember { mutableStateOf(false) }
     var pendingReloadOnReconnect by remember { mutableStateOf(false) }
     var stallWatchdogJob by remember { mutableStateOf<Job?>(null) }
-    var stallRetryCount by remember(exoPlayer) { mutableIntStateOf(0) }
-    var lastTokenRefreshTimeMs by remember(exoPlayer) { mutableLongStateOf(System.currentTimeMillis()) }
+    var watchdogGeneration by remember(exoPlayer) { mutableIntStateOf(0) }
+    var stallAttempts by remember(exoPlayer) { mutableIntStateOf(0) }
+    var stallExhausted by remember(exoPlayer) { mutableStateOf(false) }
+    var hasTerminalError by remember(mediaId) { mutableStateOf(false) }
+    var hasStalledWithFfmpeg by remember(mediaId) { mutableStateOf(false) }
+    var bypassCacheForEpisode by remember(mediaId) { mutableStateOf(false) }
+    var isLifecycleStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    var lastTokenRefreshTimeMs by remember(exoPlayer) { mutableLongStateOf(0L) }
 
     var activeMediaUri by remember(exoPlayer) { mutableStateOf<Uri?>(null) }
     var activeMediaItem by remember(exoPlayer) { mutableStateOf<MediaItem?>(null) }
@@ -1404,7 +1525,13 @@ private fun ClotubeMedia3Player(
         seekSafetyUnlockJob = null
         stallWatchdogJob?.cancel()
         stallWatchdogJob = null
-        stallRetryCount = 0
+        stallAttempts = 0
+        stallExhausted = false
+        hasTerminalError = false
+        hasStalledWithFfmpeg = false
+        bypassCacheForEpisode = false
+        engine.overrideFileSizeLengthFlag?.set(true)
+        engine.streamDiagnostics?.reset()
         isPlaybackEnded = false
         hasEnded = false
         hasStartedOnce = false
@@ -1549,53 +1676,116 @@ private fun ClotubeMedia3Player(
         }
     }
 
-    fun softReloadStream(forceTokenRefresh: Boolean = false, overridePositionMs: Long? = null) {
+    fun isActiveUriOffline(): Boolean {
+        val uri = activeMediaUri ?: return false
+        return uri.scheme.equals("file", ignoreCase = true) || uri.scheme.equals("content", ignoreCase = true)
+    }
+
+    fun activeDataSourceFactory(bypassCache: Boolean = bypassCacheForEpisode): DataSource.Factory {
+        return if (bypassCache && engine.bypassCacheDataSourceFactory != null) {
+            engine.bypassCacheDataSourceFactory
+        } else {
+            dataSourceFactory
+        }
+    }
+
+    suspend fun performReloadStream(
+        forceTokenRefresh: Boolean = false,
+        overridePositionMs: Long? = null,
+        evictConnections: Boolean = false,
+        bypassCache: Boolean = bypassCacheForEpisode,
+        switchToSoftwareDecoder: Boolean = false,
+        cancelWatchdog: Boolean = true
+    ) {
         if (isReconnecting || isPlayerDisposed) return
+        val reloadMediaId = currentMediaId
         isReconnecting = true
         isBuffering = true
-        stallWatchdogJob?.cancel()
-        stallWatchdogJob = null
+        hasTerminalError = false
+        if (cancelWatchdog) {
+            stallWatchdogJob?.cancel()
+            stallWatchdogJob = null
+        }
 
-        coroutineScope.launch {
-            try {
-                if (forceTokenRefresh) {
-                    withContext(Dispatchers.IO) {
-                        effectiveTokenRefreshProvider.refreshAccessToken()
-                            ?.takeIf { it.isNotBlank() }
-                            ?.let { ClotubeApp.cachedBearerToken = it }
-                    }
-                    lastTokenRefreshTimeMs = System.currentTimeMillis()
-                }
-                val item = activeMediaItem ?: run {
-                    val (uri, _) = withContext(Dispatchers.IO) { currentResolveUriAndStartPos() }
-                    activeMediaUri = uri
-                    buildMediaItemWithSubtitles(currentMediaId, uri, currentExternalSubtitles).also {
-                        activeMediaItem = it
-                    }
-                }
-                val resumeMs = (overridePositionMs ?: lastValidPositionMs).coerceAtLeast(0L)
-                val baseSource = ClotubeMedia3Factory.createProgressiveMediaSource(
-                    item = item,
-                    dataSourceFactory = dataSourceFactory,
-                    useFfmpegExtractor = !currentFallbackState.usedExtractorFallback
-                )
-                val source = wrapWithLoadedExternalSubtitle(baseSource)
-                withContext(Dispatchers.Main) {
-                    if (isPlayerDisposed) return@withContext
-                    exoPlayer.stop()
-                    exoPlayer.clearMediaItems()
-                    exoPlayer.setMediaSource(source, resumeMs)
-                    exoPlayer.setPlaybackSpeed(userSelectedPlaybackSpeed)
-                    exoPlayer.prepare()
-                    val shouldPlay = userIntendedToPlay && isScreenVisible()
-                    if (shouldPlay) requestPlaybackAudioFocus()
-                    exoPlayer.playWhenReady = shouldPlay
-                }
-            } catch (e: Exception) {
-                Log.e(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "softReloadStream failed: ${e.message}", e)
-            } finally {
-                isReconnecting = false
+        try {
+            if (evictConnections && engine.okHttpClient != null) {
+                ClotubeMedia3Factory.evictStaleConnections(engine.okHttpClient)
             }
+            if (forceTokenRefresh) {
+                val freshToken = withContext(Dispatchers.IO) {
+                    effectiveTokenRefreshProvider.refreshAccessToken()?.takeIf { it.isNotBlank() }
+                }
+                if (freshToken != null) {
+                    val refreshedAtMs = ClotubeApp.cachedBearerTokenTimestampMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    val src = ClotubeApp.cachedBearerTokenSource.takeIf { it != "NONE" } ?: "GMS"
+                    ClotubeApp.updateCachedBearerToken(freshToken, src, refreshedAtMs)
+                    lastTokenRefreshTimeMs = refreshedAtMs
+                }
+            }
+            if (isPlayerDisposed || currentMediaId != reloadMediaId) return
+            val item = activeMediaItem ?: run {
+                val (uri, _) = withContext(Dispatchers.IO) { currentResolveUriAndStartPos() }
+                if (uri.toString().isBlank()) return
+                activeMediaUri = uri
+                buildMediaItemWithSubtitles(reloadMediaId, uri, currentExternalSubtitles).also {
+                    activeMediaItem = it
+                }
+            }
+            if (isPlayerDisposed || currentMediaId != reloadMediaId) return
+            val resumeMs = (overridePositionMs ?: lastValidPositionMs).coerceAtLeast(0L)
+            if (switchToSoftwareDecoder) {
+                withContext(Dispatchers.Main) {
+                    if (!isPlayerDisposed) {
+                        decoderManager.selectVideoDecoder(DecoderMode.SOFTWARE)
+                        currentFallbackState.usedDecoderFallback = true
+                    }
+                }
+            }
+            val baseSource = ClotubeMedia3Factory.createProgressiveMediaSource(
+                item = item,
+                dataSourceFactory = activeDataSourceFactory(bypassCache),
+                useFfmpegExtractor = !currentFallbackState.usedExtractorFallback
+            )
+            val source = wrapWithLoadedExternalSubtitle(baseSource)
+            withContext(Dispatchers.Main) {
+                if (isPlayerDisposed || currentMediaId != reloadMediaId) return@withContext
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+                exoPlayer.setMediaSource(source, resumeMs)
+                exoPlayer.setPlaybackSpeed(userSelectedPlaybackSpeed)
+                exoPlayer.prepare()
+                val shouldPlay = userIntendedToPlay && isScreenVisible()
+                if (shouldPlay) requestPlaybackAudioFocus()
+                exoPlayer.playWhenReady = shouldPlay
+                if (shouldPlay) exoPlayer.play()
+            }
+        } catch (e: Exception) {
+            Log.e(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "softReloadStream failed: ${e.message}", e)
+        } finally {
+            isReconnecting = false
+            if (cancelWatchdog && !isPlayerDisposed && userIntendedToPlay && isScreenVisible() && !stallExhausted && !hasEnded && !isPlaybackEnded) {
+                watchdogGeneration++
+            }
+        }
+    }
+
+    fun softReloadStream(
+        forceTokenRefresh: Boolean = false,
+        overridePositionMs: Long? = null,
+        evictConnections: Boolean = false,
+        bypassCache: Boolean = bypassCacheForEpisode,
+        switchToSoftwareDecoder: Boolean = false
+    ) {
+        if (isReconnecting || isPlayerDisposed) return
+        coroutineScope.launch {
+            performReloadStream(
+                forceTokenRefresh = forceTokenRefresh,
+                overridePositionMs = overridePositionMs,
+                evictConnections = evictConnections,
+                bypassCache = bypassCache,
+                switchToSoftwareDecoder = switchToSoftwareDecoder,
+                cancelWatchdog = true
+            )
         }
     }
 
@@ -1603,7 +1793,7 @@ private fun ClotubeMedia3Player(
         val safeTarget = targetMs.coerceAtLeast(0L)
         lastValidPositionMs = safeTarget
         currentPositionMs = safeTarget
-        softReloadStream(forceTokenRefresh = false, overridePositionMs = safeTarget)
+        softReloadStream(forceTokenRefresh = false, overridePositionMs = safeTarget, evictConnections = true)
     }
 
     val networkMonitor = remember {
@@ -1611,11 +1801,172 @@ private fun ClotubeMedia3Player(
             context = context,
             hasRenderedFirstFrame = { isFirstFrameRendered }
         ) {
-            if (isFirstFrameRendered && (pendingReloadOnReconnect || (userIntendedToPlay && !hasEnded))) {
+            if (pendingReloadOnReconnect || (isFirstFrameRendered && userIntendedToPlay && !hasEnded && !hasTerminalError)) {
                 pendingReloadOnReconnect = false
-                softReloadStream(forceTokenRefresh = false)
+                stallExhausted = false
+                stallAttempts = 0
+                softReloadStream(forceTokenRefresh = false, evictConnections = true)
             }
         }
+    }
+
+    // Unified silent-spinner stall watchdog covering initial open, resume, and mid-playback
+    LaunchedEffect(exoPlayer, mediaId, userIntendedToPlay, isLifecycleStarted, hasEnded, isPlaybackEnded, stallExhausted, isPlayerDisposed, watchdogGeneration) {
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
+        if (!userIntendedToPlay || !isScreenVisible() || isPlayerDisposed || hasEnded || isPlaybackEnded || stallExhausted) {
+            return@LaunchedEffect
+        }
+        val activeJob = coroutineScope.launch {
+            Log.i(
+                BINGE_WATCHDOG_TAG,
+                "WATCHDOG_ARMED mediaId=$mediaId resumeMs=$activeResumePosMs isFirstFrameRendered=$isFirstFrameRendered"
+            )
+            var lastProgressWallMs = System.currentTimeMillis()
+            var lastObservedPosMs = exoPlayer.safePositionMs()
+            var lastObservedTotalBufMs = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
+            var continuousAdvanceBasePosMs = -1L
+
+            while (isActive && userIntendedToPlay && isScreenVisible() && !isPlayerDisposed && !hasEnded && !isPlaybackEnded && !stallExhausted) {
+                delay(WATCHDOG_POLL_INTERVAL_MS)
+                val now = System.currentTimeMillis()
+                val pos = exoPlayer.safePositionMs()
+                val totalBuf = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
+                val pbState = exoPlayer.playbackState
+                val currentlyPlaying = exoPlayer.isPlaying
+                val waitingForBuffer = isBuffering || pbState == Player.STATE_BUFFERING
+
+                // Guard against silently staying paused/frozen once READY with userIntendedToPlay == true
+                if (!isSeeking && !isReconnecting && pbState == Player.STATE_READY && !currentlyPlaying) {
+                    if (!exoPlayer.playWhenReady && isScreenVisible()) {
+                        requestPlaybackAudioFocus()
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                    }
+                }
+
+                // Reset stallAttempts only after >= 10s of continuous forward playback
+                if (currentlyPlaying && lastObservedPosMs >= 0L && pos > lastObservedPosMs + 50L) {
+                    if (continuousAdvanceBasePosMs < 0L) continuousAdvanceBasePosMs = lastObservedPosMs
+                    if (pos - continuousAdvanceBasePosMs >= CONTINUOUS_PROGRESS_RESET_MS && stallAttempts > 0) {
+                        Log.i(
+                            BINGE_WATCHDOG_TAG,
+                            "RECOVERED mediaId=$currentMediaId advancedMs=${pos - continuousAdvanceBasePosMs} resetting stallAttempts=$stallAttempts->0"
+                        )
+                        stallAttempts = 0
+                        continuousAdvanceBasePosMs = pos
+                    }
+                    lastObservedPosMs = pos
+                    lastObservedTotalBufMs = totalBuf
+                    lastProgressWallMs = now
+                    continue
+                }
+
+                val shouldMonitorStall = waitingForBuffer || (hasRenderedFirstFrame && !currentlyPlaying && !isSeeking && pbState != Player.STATE_IDLE && pbState != Player.STATE_ENDED)
+                if (!shouldMonitorStall || isReconnecting) {
+                    lastProgressWallMs = 0L
+                    lastObservedPosMs = pos
+                    lastObservedTotalBufMs = totalBuf
+                    if (!currentlyPlaying) continuousAdvanceBasePosMs = -1L
+                    continue
+                }
+
+                val posAdvanced = lastObservedPosMs >= 0L && pos > lastObservedPosMs + 50L
+                val bufGrew = lastObservedTotalBufMs >= 0L && totalBuf >= lastObservedTotalBufMs + BUFFER_GROWTH_PROGRESS_MS
+                if (lastProgressWallMs == 0L || posAdvanced || bufGrew) {
+                    lastProgressWallMs = now
+                    if (posAdvanced || lastObservedPosMs < 0L) lastObservedPosMs = pos
+                    if (bufGrew || lastObservedTotalBufMs < 0L) lastObservedTotalBufMs = totalBuf
+                    continue
+                }
+
+                val stalledForMs = now - lastProgressWallMs
+                val thresholdMs = if (!isFirstFrameRendered) INITIAL_STALL_TIMEOUT_MS else MID_PLAYBACK_STALL_TIMEOUT_MS
+                if (stalledForMs < thresholdMs) continue
+
+                continuousAdvanceBasePosMs = -1L
+                val targetPos = pos.takeIf { it > 0L } ?: lastValidPositionMs.coerceAtLeast(activeResumePosMs)
+                val tokenAgeSec = ClotubeApp.getCachedBearerTokenAgeSec()
+                val lastHttpCode = engine.streamDiagnostics?.lastHttpCode ?: 0
+                val lastHttpSummary = engine.streamDiagnostics?.lastHttpErrorSummary.orEmpty()
+                val offline = isActiveUriOffline()
+
+                if (!offline && !networkMonitor.isConnected) {
+                    Log.w(
+                        BINGE_WATCHDOG_TAG,
+                        "OFFLINE mediaId=$currentMediaId posMs=$targetPos bufferedMs=$totalBuf tokenAgeSec=$tokenAgeSec lastHttpCode=$lastHttpCode attempt=$stallAttempts useFfmpeg=${!currentFallbackState.usedExtractorFallback} bypassCache=$bypassCacheForEpisode"
+                    )
+                    isBuffering = false
+                    isSeeking = false
+                    isPlaying = false
+                    pendingReloadOnReconnect = true
+                    stallExhausted = true
+                    Toast.makeText(context, "No internet connection", Toast.LENGTH_SHORT).show()
+                    break
+                }
+
+                val nextAttempt = stallAttempts + 1
+                if (nextAttempt > MAX_STALL_ATTEMPTS) {
+                    val concreteReason = when {
+                        lastHttpCode == 403 -> lastHttpSummary.ifBlank { "HTTP 403 quota / auth failed" }
+                        lastHttpCode == 401 -> lastHttpSummary.ifBlank { "HTTP 401 auth failed" }
+                        lastHttpCode == 429 -> lastHttpSummary.ifBlank { "HTTP 429 rate limit exceeded" }
+                        lastHttpCode >= 400 -> lastHttpSummary.ifBlank { "HTTP $lastHttpCode" }
+                        else -> "Stream stalled after 3 retries"
+                    }
+                    Log.e(
+                        BINGE_WATCHDOG_TAG,
+                        "EXHAUSTED mediaId=$currentMediaId posMs=$targetPos bufferedMs=$totalBuf tokenAgeSec=$tokenAgeSec lastHttpCode=$lastHttpCode attempt=$stallAttempts useFfmpeg=${!currentFallbackState.usedExtractorFallback} bypassCache=$bypassCacheForEpisode reason=$concreteReason"
+                    )
+                    stallExhausted = true
+                    hasTerminalError = true
+                    userIntendedToPlay = false
+                    isBuffering = false
+                    isSeeking = false
+                    isPlaying = false
+                    exoPlayer.playWhenReady = false
+                    Toast.makeText(context, concreteReason, Toast.LENGTH_LONG).show()
+                    break
+                }
+
+                stallAttempts = nextAttempt
+                val needTokenRefresh = !offline && (
+                    isTokenMissingOrStale(TOKEN_MAX_AGE_FOR_STALL_REFRESH_MS) ||
+                        lastHttpCode == 401 ||
+                        lastHttpCode == 403
+                    )
+                val switchExtractor = nextAttempt >= 2
+                val useBypassCache = nextAttempt >= 3
+                val useSoftwareVideo = nextAttempt >= 3 && (hasRenderedFirstFrame || isFirstFrameRendered)
+
+                if (!currentFallbackState.usedExtractorFallback) {
+                    hasStalledWithFfmpeg = true
+                }
+                if (switchExtractor) {
+                    currentFallbackState.usedExtractorFallback = true
+                }
+                if (useBypassCache) {
+                    bypassCacheForEpisode = true
+                }
+
+                Log.w(
+                    BINGE_WATCHDOG_TAG,
+                    "WATCHDOG_TRIGGER mediaId=$currentMediaId posMs=$targetPos bufferedMs=$totalBuf stalledForMs=$stalledForMs tokenAgeSec=$tokenAgeSec lastHttpCode=$lastHttpCode attempt=$nextAttempt useFfmpeg=${!currentFallbackState.usedExtractorFallback} bypassCache=$bypassCacheForEpisode refreshToken=$needTokenRefresh swVideo=$useSoftwareVideo"
+                )
+                performReloadStream(
+                    forceTokenRefresh = needTokenRefresh,
+                    overridePositionMs = targetPos,
+                    evictConnections = true,
+                    bypassCache = useBypassCache || bypassCacheForEpisode,
+                    switchToSoftwareDecoder = useSoftwareVideo,
+                    cancelWatchdog = false
+                )
+                lastProgressWallMs = System.currentTimeMillis()
+                lastObservedPosMs = -1L
+                lastObservedTotalBufMs = -1L
+            }
+        }
+        stallWatchdogJob = activeJob
     }
 
     // Main ExoPlayer listener (session-scoped so episode swaps never tear down ExoPlayer)
@@ -1626,21 +1977,11 @@ private fun ClotubeMedia3Player(
                 isBuffering = (playbackState == Player.STATE_BUFFERING)
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
-                        if (isFirstFrameRendered && lastValidPositionMs > 0L && userIntendedToPlay && stallWatchdogJob == null && stallRetryCount < 1) {
-                            stallWatchdogJob = coroutineScope.launch {
-                                delay(25_000L)
-                                if (isBuffering && networkMonitor.isConnected && isFirstFrameRendered && lastValidPositionMs > 0L) {
-                                    stallRetryCount++
-                                    Log.w(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "Buffer stall watchdog (25s); reloading stream")
-                                    softReloadStream(forceTokenRefresh = false)
-                                }
-                            }
+                        if (stallExhausted || hasTerminalError) {
+                            isBuffering = false
                         }
                     }
                     Player.STATE_READY -> {
-                        stallWatchdogJob?.cancel()
-                        stallWatchdogJob = null
-                        stallRetryCount = 0
                         unlockSeeking()
                         val dur = exoPlayer.safeDurationMs()
                         if (dur > 0L) {
@@ -1657,8 +1998,10 @@ private fun ClotubeMedia3Player(
                         if (!isScreenVisible()) {
                             exoPlayer.pause()
                             isPlaying = false
-                        } else if (userIntendedToPlay && exoPlayer.playWhenReady) {
+                        } else if (userIntendedToPlay && !hasEnded && !stallExhausted) {
                             requestPlaybackAudioFocus()
+                            if (!exoPlayer.playWhenReady) exoPlayer.playWhenReady = true
+                            if (!exoPlayer.isPlaying) exoPlayer.play()
                         }
                         trackRevision++
                     }
@@ -1727,8 +2070,30 @@ private fun ClotubeMedia3Player(
             override fun onRenderedFirstFrame() {
                 hasRenderedFirstFrame = true
                 isFirstFrameRendered = true
-                isBuffering = false
                 unlockSeeking()
+                val pbState = exoPlayer.playbackState
+                if (pbState == Player.STATE_READY || exoPlayer.isPlaying) {
+                    isBuffering = false
+                    if (userIntendedToPlay && isScreenVisible() && !hasEnded && !stallExhausted && !hasTerminalError) {
+                        requestPlaybackAudioFocus()
+                        if (!exoPlayer.playWhenReady) {
+                            exoPlayer.playWhenReady = true
+                        }
+                        if (!exoPlayer.isPlaying) {
+                            exoPlayer.play()
+                        }
+                    }
+                } else if (pbState == Player.STATE_BUFFERING && userIntendedToPlay && !stallExhausted && !hasTerminalError) {
+                    // Keep buffering state honest if the first frame rendered before playback buffer filled.
+                    isBuffering = true
+                    if (isScreenVisible()) {
+                        requestPlaybackAudioFocus()
+                        if (!exoPlayer.playWhenReady) exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                    }
+                } else {
+                    isBuffering = false
+                }
             }
 
             override fun onPositionDiscontinuity(
@@ -1778,11 +2143,12 @@ private fun ClotubeMedia3Player(
                     error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
                         error.errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION
                     )
-                val targetPos = exoPlayer.currentPosition.coerceAtLeast(activeResumePosMs)
+                val targetPos = exoPlayer.safePositionMs().takeIf { it > 0L } ?: lastValidPositionMs.coerceAtLeast(activeResumePosMs)
 
                 val httpError = generateSequence<Throwable>(error) { it.cause }
                     .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
                     .firstOrNull()
+                val httpCode = httpError?.responseCode ?: engine.streamDiagnostics?.lastHttpCode ?: 0
                 val isAuthHttpError = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
                     httpError != null &&
                     (httpError.responseCode == 401 || httpError.responseCode == 403)
@@ -1804,27 +2170,61 @@ private fun ClotubeMedia3Player(
                     error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
                     error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
 
+                // 0. Range length override guard: retry once without overriding DataSpec.length
+                if (!isLocalFileError && !state.usedLengthOverrideFallback && error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE && item != null) {
+                    state.usedLengthOverrideFallback = true
+                    state.disableLengthOverride = true
+                    engine.overrideFileSizeLengthFlag?.set(false)
+                    Log.w(
+                        ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                        "READ_POSITION_OUT_OF_RANGE mediaId=$currentMediaId fileSize=${engine.fileSizeLookup?.invoke(currentMediaId)}; retrying once without overriding DataSpec.length at ${targetPos}ms"
+                    )
+                    val baseSource = ClotubeMedia3Factory.createProgressiveMediaSource(
+                        item = item,
+                        dataSourceFactory = activeDataSourceFactory(),
+                        useFfmpegExtractor = !state.usedExtractorFallback
+                    )
+                    val retrySource = wrapWithLoadedExternalSubtitle(baseSource)
+                    exoPlayer.stop()
+                    exoPlayer.clearMediaItems()
+                    exoPlayer.setMediaSource(retrySource, targetPos)
+                    exoPlayer.setPlaybackSpeed(userSelectedPlaybackSpeed)
+                    exoPlayer.prepare()
+                    val shouldPlay = userIntendedToPlay && isScreenVisible()
+                    if (shouldPlay) requestPlaybackAudioFocus()
+                    exoPlayer.playWhenReady = shouldPlay
+                    if (shouldPlay) exoPlayer.play()
+                    return
+                }
+
                 // 1. Remote Drive URI: 1-shot 401/403 token refresh or transient IO retry
                 if (isRemoteUri && networkMonitor.isConnected && !state.usedAuthRetry && (isAuthHttpError || isTransientIoError) && item != null) {
                     state.usedAuthRetry = true
                     val errorMediaId = currentMediaId
                     Log.w(
                         ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
-                        "Auth/IO retry (${error.errorCodeName}) at ${targetPos}ms for $errorMediaId"
+                        "Auth/IO retry (${error.errorCodeName} http=$httpCode) at ${targetPos}ms for $errorMediaId"
                     )
                     coroutineScope.launch {
-                        withContext(Dispatchers.IO) {
-                            effectiveTokenRefreshProvider.refreshAccessToken()
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { ClotubeApp.cachedBearerToken = it }
+                        if (engine.okHttpClient != null) {
+                            ClotubeMedia3Factory.evictStaleConnections(engine.okHttpClient)
                         }
-                        lastTokenRefreshTimeMs = System.currentTimeMillis()
+                        val freshToken = withContext(Dispatchers.IO) {
+                            effectiveTokenRefreshProvider.refreshAccessToken()?.takeIf { it.isNotBlank() }
+                        }
+                        if (freshToken != null) {
+                            val refreshedAtMs = ClotubeApp.cachedBearerTokenTimestampMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                            val src = ClotubeApp.cachedBearerTokenSource.takeIf { it != "NONE" } ?: "GMS"
+                            ClotubeApp.updateCachedBearerToken(freshToken, src, refreshedAtMs)
+                            lastTokenRefreshTimeMs = refreshedAtMs
+                        }
                         if (isPlayerDisposed || currentMediaId != errorMediaId) return@launch
-                        val retrySource = ClotubeMedia3Factory.createProgressiveMediaSource(
+                        val baseRetrySource = ClotubeMedia3Factory.createProgressiveMediaSource(
                             item = item,
-                            dataSourceFactory = dataSourceFactory,
+                            dataSourceFactory = activeDataSourceFactory(),
                             useFfmpegExtractor = !state.usedExtractorFallback
                         )
+                        val retrySource = wrapWithLoadedExternalSubtitle(baseRetrySource)
                         exoPlayer.stop()
                         exoPlayer.clearMediaItems()
                         exoPlayer.setMediaSource(retrySource, targetPos)
@@ -1845,11 +2245,12 @@ private fun ClotubeMedia3Player(
                         ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
                         "Extractor fallback to DefaultMediaSourceFactory (${error.errorCodeName}) at ${targetPos}ms"
                     )
-                    val fallbackSource = ClotubeMedia3Factory.createProgressiveMediaSource(
+                    val baseFallbackSource = ClotubeMedia3Factory.createProgressiveMediaSource(
                         item = item,
-                        dataSourceFactory = dataSourceFactory,
+                        dataSourceFactory = activeDataSourceFactory(),
                         useFfmpegExtractor = false
                     )
+                    val fallbackSource = wrapWithLoadedExternalSubtitle(baseFallbackSource)
                     exoPlayer.stop()
                     exoPlayer.clearMediaItems()
                     exoPlayer.setMediaSource(fallbackSource, targetPos)
@@ -1877,11 +2278,12 @@ private fun ClotubeMedia3Player(
                         ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
                         "Decoder fallback (${if (isAudioRendererFailure) "audio=FFMPEG" else "video=SOFTWARE"}, ${error.errorCodeName}) at ${targetPos}ms"
                     )
-                    val source = ClotubeMedia3Factory.createProgressiveMediaSource(
+                    val baseSource = ClotubeMedia3Factory.createProgressiveMediaSource(
                         item = item,
-                        dataSourceFactory = dataSourceFactory,
+                        dataSourceFactory = activeDataSourceFactory(),
                         useFfmpegExtractor = !state.usedExtractorFallback
                     )
+                    val source = wrapWithLoadedExternalSubtitle(baseSource)
                     exoPlayer.stop()
                     exoPlayer.clearMediaItems()
                     exoPlayer.setMediaSource(source, targetPos)
@@ -1895,19 +2297,24 @@ private fun ClotubeMedia3Player(
                 }
 
                 // 4. Terminal error: stop loading indicators and do not loop
+                val errDetail = engine.streamDiagnostics?.lastHttpErrorSummary
+                    ?.takeIf { it.isNotBlank() && httpCode in intArrayOf(401, 403, 429) }
+                    ?: error.errorCodeName
                 Log.e(
                     ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
-                    "Terminal playback error (${error.errorCodeName}): ${error.message}",
+                    "Terminal playback error (${error.errorCodeName} http=$httpCode detail=$errDetail): ${error.message}",
                     error
                 )
                 stallWatchdogJob?.cancel()
                 stallWatchdogJob = null
+                hasTerminalError = true
+                stallExhausted = true
                 unlockSeeking()
                 isBuffering = false
                 isSeeking = false
                 isPlaying = false
                 isPlaybackEnded = false
-                Toast.makeText(context, "Playback error: ${error.errorCodeName}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Playback error: $errDetail", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -1937,6 +2344,14 @@ private fun ClotubeMedia3Player(
             playerViewRef?.player = null
             playerViewRef = null
             exoPlayer.removeListener(listener)
+            runCatching { engine.blockCache?.release() }
+            if (engine.ownsOkHttpClient && engine.okHttpClient != null) {
+                val clientToClose = engine.okHttpClient
+                CoroutineScope(Dispatchers.IO).launch {
+                    ClotubeMedia3Factory.cancelAllCalls(clientToClose)
+                    ClotubeMedia3Factory.evictStaleConnections(clientToClose)
+                }
+            }
             runCatching { exoPlayer.stop() }
             runCatching { decoderManager.detach() }
             runCatching { exoPlayer.release() }
@@ -1950,7 +2365,6 @@ private fun ClotubeMedia3Player(
         fallbackState.reset()
         decoderManager.selectVideoDecoder(DecoderMode.AUTO)
         decoderManager.selectAudioDecoder(DecoderMode.AUTO)
-        lastTokenRefreshTimeMs = System.currentTimeMillis()
         hasAppliedStickyTracks = false
         hasAppliedStickySubtitles = false
         hasAppliedStickyAudio = false
@@ -1966,6 +2380,7 @@ private fun ClotubeMedia3Player(
         }
         if (uri.toString().isBlank()) {
             isBuffering = false
+            hasTerminalError = true
             Toast.makeText(context, "Stream link resolution failed", Toast.LENGTH_SHORT).show()
             return@LaunchedEffect
         }
@@ -1979,7 +2394,7 @@ private fun ClotubeMedia3Player(
         activeMediaItem = item
         val mediaSource = ClotubeMedia3Factory.createProgressiveMediaSource(
             item = item,
-            dataSourceFactory = dataSourceFactory,
+            dataSourceFactory = activeDataSourceFactory(bypassCache = false),
             useFfmpegExtractor = true
         )
 
@@ -1990,12 +2405,21 @@ private fun ClotubeMedia3Player(
         }
         userSelectedPlaybackSpeed = initialSpeed
         currentSpeed = initialSpeed
+        val isOffline = uri.scheme.equals("file", ignoreCase = true) || uri.scheme.equals("content", ignoreCase = true)
+        val tokenPresent = !ClotubeApp.cachedBearerToken.isNullOrBlank()
+        val tokenAgeSec = ClotubeApp.getCachedBearerTokenAgeSec()
+        val fileSize = engine.fileSizeLookup?.invoke(mediaId) ?: -1L
+        Log.i(
+            ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+            "LOAD_START mediaId=$mediaId resumeMs=$activeResumePosMs useFfmpeg=true tokenPresent=$tokenPresent tokenAgeSec=$tokenAgeSec offline=$isOffline fileSize=$fileSize"
+        )
         exoPlayer.setMediaSource(mediaSource, activeResumePosMs)
         exoPlayer.setPlaybackSpeed(initialSpeed)
         exoPlayer.prepare()
         val shouldPlay = isScreenVisible()
         if (shouldPlay) requestPlaybackAudioFocus()
         exoPlayer.playWhenReady = shouldPlay
+        if (shouldPlay) exoPlayer.play()
         currentOnMediaPreparedForId?.invoke(mediaId)
     }
 
@@ -2004,8 +2428,12 @@ private fun ClotubeMedia3Player(
         val observer = LifecycleEventObserver { _, event ->
             val inPip = isInPipNow()
             when (event) {
+                Lifecycle.Event.ON_START -> {
+                    isLifecycleStarted = true
+                }
                 Lifecycle.Event.ON_PAUSE -> {
                     if (!inPip) {
+                        isLifecycleStarted = false
                         stallWatchdogJob?.cancel()
                         stallWatchdogJob = null
                         seekDebounceJob?.cancel()
@@ -2030,6 +2458,7 @@ private fun ClotubeMedia3Player(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     if (!inPip) {
+                        isLifecycleStarted = false
                         stallWatchdogJob?.cancel()
                         stallWatchdogJob = null
                         seekDebounceJob?.cancel()
@@ -2055,6 +2484,7 @@ private fun ClotubeMedia3Player(
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
+                    isLifecycleStarted = true
                     bluetoothAudioKeepAlive.start()
                     playerViewRef?.onResume()
                     playerViewRef?.let { viewRef ->
@@ -2068,6 +2498,7 @@ private fun ClotubeMedia3Player(
                     )
                 }
                 Lifecycle.Event.ON_DESTROY -> {
+                    isLifecycleStarted = false
                     stallWatchdogJob?.cancel()
                     stallWatchdogJob = null
                     seekDebounceJob?.cancel()
@@ -2136,9 +2567,6 @@ private fun ClotubeMedia3Player(
                         isFirstFrameRendered = true
                         hasRenderedFirstFrame = true
                         isBuffering = false
-                        stallWatchdogJob?.cancel()
-                        stallWatchdogJob = null
-                        stallRetryCount = 0
                     }
                 }
             }
@@ -2425,9 +2853,8 @@ private fun ClotubeMedia3Player(
         accumulatedSeekTargetMs = -1L
         seekWatchdogJob?.cancel()
         seekWatchdogJob = null
-        stallWatchdogJob?.cancel()
-        stallWatchdogJob = null
-        stallRetryCount = 0
+        stallExhausted = false
+        hasTerminalError = false
 
         val totalDur = if (durationMs > 0L) durationMs else exoPlayer.safeDurationMs()
         val safeTarget = if (totalDur > 0L) {
@@ -2438,12 +2865,18 @@ private fun ClotubeMedia3Player(
         lastValidPositionMs = safeTarget
         currentPositionMs = safeTarget
 
-        val elapsedSinceTokenRefresh = System.currentTimeMillis() - lastTokenRefreshTimeMs
-        if (elapsedSinceTokenRefresh > 50 * 60 * 1000L) {
+        val tokenAgeMs = if (ClotubeApp.cachedBearerTokenTimestampMs > 0L) {
+            System.currentTimeMillis() - ClotubeApp.cachedBearerTokenTimestampMs
+        } else if (lastTokenRefreshTimeMs > 0L) {
+            System.currentTimeMillis() - lastTokenRefreshTimeMs
+        } else {
+            Long.MAX_VALUE
+        }
+        if (!isActiveUriOffline() && tokenAgeMs > TOKEN_MAX_AGE_FOR_LOAD_MS) {
             val clampedTarget = if (totalDur > 0L && safeTarget >= totalDur - 5000L) 0L else safeTarget
             currentPositionMs = clampedTarget
             lastValidPositionMs = clampedTarget
-            softReloadStream(forceTokenRefresh = true, overridePositionMs = clampedTarget)
+            softReloadStream(forceTokenRefresh = true, overridePositionMs = clampedTarget, evictConnections = true)
             return
         }
 
@@ -2470,6 +2903,10 @@ private fun ClotubeMedia3Player(
             lastValidPositionMs = 0L
             isPlaybackEnded = false
             hasEnded = false
+            hasTerminalError = false
+            stallExhausted = false
+            stallAttempts = 0
+            isSeeking = false
             isBuffering = true
             isPlaying = true
             userIntendedToPlay = true
@@ -2485,9 +2922,35 @@ private fun ClotubeMedia3Player(
             isBuffering = false
             exoPlayer.pause()
             autoHideJob?.cancel()
+        } else if (hasTerminalError || stallExhausted || exoPlayer.playerError != null || exoPlayer.playbackState == Player.STATE_IDLE) {
+            val retryPos = lastValidPositionMs.coerceAtLeast(activeResumePosMs)
+            hasTerminalError = false
+            stallExhausted = false
+            stallAttempts = 0
+            isSeeking = false
+            isPlaybackEnded = false
+            hasEnded = false
+            userIntendedToPlay = true
+            isBuffering = true
+            currentFallbackState.usedAuthRetry = false
+            if (hasStalledWithFfmpeg && !currentFallbackState.usedExtractorFallback) {
+                currentFallbackState.usedExtractorFallback = true
+            }
+            Log.i(
+                BINGE_WATCHDOG_TAG,
+                "USER_RETRY mediaId=$currentMediaId posMs=$retryPos useFfmpeg=${!currentFallbackState.usedExtractorFallback} bypassCache=$bypassCacheForEpisode"
+            )
+            softReloadStream(
+                forceTokenRefresh = !isActiveUriOffline(),
+                overridePositionMs = retryPos,
+                evictConnections = true
+            )
         } else {
             userIntendedToPlay = true
-            isPlaying = true
+            isSeeking = false
+            val isStillBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+            isBuffering = isStillBuffering
+            isPlaying = !isStillBuffering
             requestPlaybackAudioFocus()
             exoPlayer.playWhenReady = true
             exoPlayer.play()

@@ -91,8 +91,10 @@ object NavRoutes {
     const val MEDIA_LIBRARY = "media_library"
     const val PLAYER = "player/{fileId}/{title}?seriesId={seriesId}"
     const val SERIES_DETAIL = "series/{seriesId}?episodeId={episodeId}&positionMs={positionMs}&autoPlayEpisodeId={autoPlayEpisodeId}"
-    const val SETTINGS = "settings"
+    const val SETTINGS = "settings?focusTmdb={focusTmdb}"
     const val DISCOVER_EXPANDED = "discover_expanded/{feedKey}/{title}?genreId={genreId}"
+
+    fun settingsRoute(focusTmdb: Boolean = false): String = "settings?focusTmdb=$focusTmdb"
     const val TITLE_DETAIL =
         "title_detail?title={title}&mediaType={mediaType}&imdbId={imdbId}&tmdbId={tmdbId}&year={year}&posterUrl={posterUrl}&backdropUrl={backdropUrl}&overview={overview}&driveMovieId={driveMovieId}&driveSeriesId={driveSeriesId}"
 
@@ -312,7 +314,7 @@ fun ClotubeNavHost(
                         }
                     },
                     onNavigateToSettings = {
-                        navController.navigate(NavRoutes.SETTINGS)
+                        navController.navigate(NavRoutes.settingsRoute())
                     },
                     onNavigateToSeriesDetail = { seriesId, autoPlayEpisodeId ->
                         android.util.Log.i("ClotubePlayer", "--> NavHost navigating to SeriesDetail: seriesId=$seriesId, autoPlayEpisodeId=$autoPlayEpisodeId")
@@ -366,6 +368,9 @@ fun ClotubeNavHost(
                     highlightedWatchlistEntryId = highlightedWatchlistEntryId,
                     onWatchlistHighlightConsumed = {
                         homeBackStackEntry.savedStateHandle["highlighted_watchlist_entry_id"] = null
+                    },
+                    onOpenTmdbSettings = {
+                        navController.navigate(NavRoutes.settingsRoute(focusTmdb = true))
                     }
                 )
             }
@@ -412,6 +417,9 @@ fun ClotubeNavHost(
                                 driveSeriesId = driveSeriesId
                             )
                         )
+                    },
+                    onOpenTmdbSettings = {
+                        navController.navigate(NavRoutes.settingsRoute(focusTmdb = true))
                     }
                 )
             }
@@ -666,16 +674,24 @@ fun ClotubeNavHost(
             // SETTINGS SCREEN
             composable(
                 route = NavRoutes.SETTINGS,
+                arguments = listOf(
+                    navArgument("focusTmdb") {
+                        type = NavType.BoolType
+                        defaultValue = false
+                    }
+                ),
                 enterTransition = { MaterialSharedZAxisMotion.enterTransition },
                 exitTransition = { MaterialSharedZAxisMotion.exitTransition },
                 popEnterTransition = { MaterialSharedZAxisMotion.popEnterTransition },
                 popExitTransition = { MaterialSharedZAxisMotion.popExitTransition }
-            ) {
+            ) { backStackEntry ->
+                val focusTmdb = backStackEntry.arguments?.getBoolean("focusTmdb") ?: false
                 SettingsScreen(
                     viewModel = videoViewModel,
                     onNavigateBack = {
                         navController.popBackStack()
-                    }
+                    },
+                    focusTmdb = focusTmdb
                 )
             }
 
@@ -838,6 +854,35 @@ fun ClotubeNavHost(
                         }
                         videoViewModel.selectTab(NavigationTab.WATCHLIST)
                         navController.popBackStack(NavRoutes.HOME, inclusive = false)
+                    },
+                    onSearchQuery = { query ->
+                        val trimmed = query.trim()
+                        if (trimmed.isNotBlank()) {
+                            videoViewModel.onSearchQueryChanged(trimmed)
+                            navController.navigate(NavRoutes.SEARCH)
+                        }
+                    },
+                    onGenreClick = { genreName ->
+                        val cleanGenre = genreName.trim()
+                        if (cleanGenre.isNotBlank()) {
+                            val match = com.clotube.app.data.metadata.GlobalCatalogSearchEngine.DISCOVER_GENRES
+                                .firstOrNull { it.label.equals(cleanGenre, ignoreCase = true) }
+                            val genreId = if (mediaTypeArg == WatchlistMediaType.SERIES) {
+                                match?.tvGenreId ?: match?.movieGenreId
+                            } else {
+                                match?.movieGenreId ?: match?.tvGenreId
+                            }
+                            if (match != null && genreId != null) {
+                                val feedKey = if (mediaTypeArg == WatchlistMediaType.SERIES) "genre_series" else "genre_movies"
+                                navController.navigate(NavRoutes.discoverExpandedRoute(feedKey, match.label, genreId))
+                            } else {
+                                videoViewModel.onSearchQueryChanged(cleanGenre)
+                                navController.navigate(NavRoutes.SEARCH)
+                            }
+                        }
+                    },
+                    onOpenTmdbSettings = {
+                        navController.navigate(NavRoutes.settingsRoute(focusTmdb = true))
                     }
                 )
             }

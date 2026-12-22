@@ -64,6 +64,10 @@ data class AppSettingsState(
 @Keep
 object AppSettingsPreferences {
 
+    @Volatile
+    var cachedBufferDepthMs: Int = AppSettingsState().bufferDepthMs
+        private set
+
     private val KEY_SEEK_STEP_SECONDS = intPreferencesKey("seek_step_seconds")
     private val KEY_BUFFER_DEPTH_MS = intPreferencesKey("buffer_depth_ms")
     private val KEY_DEFAULT_SPEED = floatPreferencesKey("default_speed")
@@ -85,6 +89,7 @@ object AppSettingsPreferences {
         val bufferDepth = prefs[KEY_BUFFER_DEPTH_MS]?.takeIf {
             it in AppSettingsState.ALLOWED_BUFFER_DEPTHS_MS
         } ?: defaults.bufferDepthMs
+        cachedBufferDepthMs = bufferDepth
 
         val rawSpeed = prefs[KEY_DEFAULT_SPEED] ?: defaults.defaultSpeed
         val defaultSpeed = AppSettingsState.ALLOWED_SPEEDS.firstOrNull {
@@ -156,6 +161,7 @@ object AppSettingsPreferences {
 
     suspend fun setBufferDepthMs(context: Context, depthMs: Int) = withContext(Dispatchers.IO) {
         val valid = depthMs.takeIf { it in AppSettingsState.ALLOWED_BUFFER_DEPTHS_MS } ?: 3000
+        cachedBufferDepthMs = valid
         context.applicationContext.appSettingsDataStore.edit { prefs ->
             prefs[KEY_BUFFER_DEPTH_MS] = valid
         }

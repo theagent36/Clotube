@@ -88,7 +88,6 @@ object SequenceManager {
 
     private const val TAG = "SequenceManager"
     private const val FILE_NAME = "clotube_sequences.json"
-    private const val TMDB_API_KEY = "84148a68b492c79f33269f8323e0702e"
 
     private val ioMutex = Mutex()
     private val httpClient: OkHttpClient by lazy {
@@ -738,24 +737,23 @@ object SequenceManager {
             var collectionId = explicitCollectionId
             if (collectionId == null && queryTitle.isNotBlank()) {
                 val encoded = Uri.encode(queryTitle)
-                val searchUrl = "https://api.themoviedb.org/3/search/collection?api_key=$TMDB_API_KEY&query=$encoded&include_adult=false&language=en-US&page=1"
-                val searchReq = Request.Builder().url(searchUrl).get().build()
-                httpClient.newCall(searchReq).execute().use { res ->
-                    if (res.isSuccessful) {
-                        val results = JSONObject(res.body?.string().orEmpty()).optJSONArray("results")
-                        if (results != null && results.length() > 0) {
-                            collectionId = results.getJSONObject(0).optInt("id", -1).takeIf { it > 0 }
-                        }
+                val searchBody = com.clotube.app.data.metadata.OnlineMetadataResolver.executeTmdbGet(
+                    "/search/collection?query=$encoded&include_adult=false&language=en-US&page=1"
+                )
+                if (!searchBody.isNullOrBlank()) {
+                    val results = JSONObject(searchBody).optJSONArray("results")
+                    if (results != null && results.length() > 0) {
+                        collectionId = results.getJSONObject(0).optInt("id", -1).takeIf { it > 0 }
                     }
                 }
             }
 
             val targetId = collectionId ?: return null
-            val colUrl = "https://api.themoviedb.org/3/collection/$targetId?api_key=$TMDB_API_KEY&language=en-US"
-            val colReq = Request.Builder().url(colUrl).get().build()
-            httpClient.newCall(colReq).execute().use { res ->
-                if (!res.isSuccessful) return null
-                val json = JSONObject(res.body?.string().orEmpty())
+            val colBody = com.clotube.app.data.metadata.OnlineMetadataResolver.executeTmdbGet(
+                "/collection/$targetId?language=en-US"
+            ) ?: return null
+            run {
+                val json = JSONObject(colBody)
                 val colName = json.optString("name", queryTitle).trim().ifBlank { queryTitle }
                 val parts = json.optJSONArray("parts") ?: return null
                 val steps = ArrayList<SequenceStep>(parts.length())

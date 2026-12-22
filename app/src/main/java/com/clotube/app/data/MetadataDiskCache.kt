@@ -92,7 +92,28 @@ object MetadataDiskCache {
     private const val FILE_NAME = "clotube_metadata_cache.json"
     private const val LEGACY_MOVIE_FILE_NAME = "movie_metadata_cache.json"
     private const val TTL_MILLIS = 7L * 24 * 60 * 60 * 1000L // 7 days
+    private const val SPARSE_DETAIL_TTL_MILLIS = 6L * 60 * 60 * 1000L // 6 hours for sparse details
     private const val EMPTY_TRAILER_TTL_MILLIS = 5L * 60 * 1000L // 5 minutes for trailer-less entries
+    private const val EMPTY_CAST_PHOTOS_TTL_MILLIS = 5L * 60 * 1000L // 5 minutes when cast has zero photos
+    private const val EMPTY_IMDB_RATING_TTL_MILLIS = 2L * 60 * 1000L // 2 minutes when IMDb rating is blank
+    private const val EMPTY_TMDB_RATING_TTL_MILLIS = 5L * 60 * 1000L // 5 minutes when TMDB rating is blank
+
+    private fun isRichDetailFresh(
+        detail: OnlineMetadataResolver.RichTitleDetail,
+        now: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (detail.schemaVersion < OnlineMetadataResolver.RICH_DETAIL_SCHEMA_VERSION) return false
+        val age = now - detail.fetchedAtMs
+        if (age >= TTL_MILLIS) return false
+        if (detail.trailers.isEmpty() && age >= EMPTY_TRAILER_TTL_MILLIS) return false
+        if (detail.imdbRating.isBlank() && age >= EMPTY_IMDB_RATING_TTL_MILLIS) return false
+        if (detail.tmdbRating.isBlank() && age >= EMPTY_TMDB_RATING_TTL_MILLIS) return false
+        val missingCastPhotos = detail.cast.isNotEmpty() && detail.cast.none { it.profileUrl.isNotBlank() }
+        if (missingCastPhotos && age >= EMPTY_CAST_PHOTOS_TTL_MILLIS) return false
+        val isSparse = detail.cast.isEmpty() && detail.productionCompanies.isEmpty() && detail.photos.isEmpty()
+        if (isSparse && age >= SPARSE_DETAIL_TTL_MILLIS) return false
+        return true
+    }
 
     private val mutex = Mutex()
     private val memoryMap = ConcurrentHashMap<String, CachedMetadataRecord>()
@@ -216,8 +237,7 @@ object MetadataDiskCache {
                             val rKey = rKeys.next()
                             val detailObj = richObj.optJSONObject(rKey) ?: continue
                             val detail = OnlineMetadataResolver.RichTitleDetail.fromJsonObject(detailObj) ?: continue
-                            val maxAge = if (detail.trailers.isEmpty()) EMPTY_TRAILER_TTL_MILLIS else TTL_MILLIS
-                            if (now - detail.fetchedAtMs < maxAge) {
+                            if (isRichDetailFresh(detail, now)) {
                                 richDetailMap[rKey.trim().lowercase()] = detail
                                 richCount++
                             }
@@ -293,8 +313,7 @@ object MetadataDiskCache {
         val cleanKey = key.trim().lowercase()
         if (cleanKey.isBlank()) return null
         val detail = richDetailMap[cleanKey] ?: return null
-        val maxAge = if (detail.trailers.isEmpty()) EMPTY_TRAILER_TTL_MILLIS else TTL_MILLIS
-        if (System.currentTimeMillis() - detail.fetchedAtMs >= maxAge) {
+        if (!isRichDetailFresh(detail)) {
             richDetailMap.remove(cleanKey)
             return null
         }
@@ -323,6 +342,21 @@ object MetadataDiskCache {
     }
 
     /**
+     * Removes a single cached RichTitleDetail snapshot (used by manual force-refresh).
+     */
+    suspend fun removeRichTitleDetail(
+        context: Context,
+        key: String
+    ) {
+        ensureLoaded(context)
+        val cleanKey = key.trim().lowercase()
+        if (cleanKey.isBlank()) return
+        if (richDetailMap.remove(cleanKey) != null) {
+            scheduleDebouncedFlush(context)
+        }
+    }
+
+    /**
      * Returns a non-blocking snapshot map of normalizedTitle -> actor/director names
      * from cached RichTitleDetail entries already in memory so search queries match cast in O(1).
      */
@@ -334,6 +368,14 @@ object MetadataDiskCache {
             val names = LinkedHashSet<String>()
             for (member in detail.cast) {
                 val n = member.name.trim()
+                if (n.isNotBlank()) names.add(n)
+            }
+            for (dir in detail.directors) {
+                val n = dir.trim()
+                if (n.isNotBlank()) names.add(n)
+            }
+            for (wr in detail.writers) {
+                val n = wr.trim()
                 if (n.isNotBlank()) names.add(n)
             }
             if (detail.directorOrCreator.isNotBlank()) {

@@ -7,18 +7,24 @@ import android.util.Base64
 import android.util.Log
 import androidx.annotation.Keep
 import androidx.browser.customtabs.CustomTabsIntent
+import com.clotube.app.ClotubeApp
 import com.clotube.app.data.ByocConfigManager
 import com.clotube.app.data.ByocOAuthConfig
 import com.clotube.app.data.ByocSessionTokens
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -27,6 +33,8 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Coroutine-safe OAuth 2.0 Loopback (http://127.0.0.1) + PKCE manager for Bring Your Own Cloud (BYOC).
@@ -42,11 +50,31 @@ object ByocOAuthManager {
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
             .build()
     }
+
+    private suspend fun executeCancellable(request: Request): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = httpClient.newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
 
     private val refreshMutex = Mutex()
 
@@ -375,7 +403,10 @@ object ByocOAuthManager {
             httpClient.newCall(tokenRequest).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    Log.e(TAG, "Code exchange failed: HTTP ${response.code} - $body")
+                    val errorCode = runCatching {
+                        JsonParser.parseString(body).asJsonObject.get("error")?.asString
+                    }.getOrNull().orEmpty()
+                    Log.e(TAG, "Code exchange failed: source=BYOC status=${response.code} error=$errorCode")
                     val errorMsg = try {
                         val errorJson = JsonParser.parseString(body).asJsonObject
                         errorJson.get("error_description")?.asString
@@ -411,8 +442,10 @@ object ByocOAuthManager {
                     userAvatarUrl = userInfo.third
                 )
 
+                val nowMs = System.currentTimeMillis()
                 ByocConfigManager.saveSession(context, session)
-                Log.i(TAG, "Successfully authenticated BYOC session for user ${session.userEmail}")
+                ClotubeApp.updateCachedBearerToken(accessToken, "BYOC", nowMs)
+                Log.i(TAG, "BYOC code exchange succeeded: source=BYOC user=${session.userEmail} expiresIn=${expiresIn}s")
                 Result.success(session)
             }
         } catch (e: Exception) {
@@ -458,21 +491,40 @@ object ByocOAuthManager {
      */
     suspend fun getValidByocAccessToken(context: Context, forceRefresh: Boolean = false): String = withContext(Dispatchers.IO) {
         refreshMutex.withLock {
-            val session = ByocConfigManager.getSession(context) ?: return@withLock ""
+            val session = ByocConfigManager.getSession(context) ?: run {
+                ClotubeApp.clearCachedBearerToken()
+                return@withLock ""
+            }
             val now = System.currentTimeMillis()
 
             // Reuse in-memory/disk access token if not force-refreshed and still valid for > 5 minutes
             if (!forceRefresh && session.accessToken.isNotBlank() && (now < session.expiresAtMs - 5 * 60_000L)) {
+                val estimatedIssuedAtMs = if (ClotubeApp.cachedBearerToken == session.accessToken && ClotubeApp.cachedBearerTokenTimestampMs > 0L) {
+                    ClotubeApp.cachedBearerTokenTimestampMs
+                } else {
+                    (session.expiresAtMs - 3600_000L).coerceAtLeast(1L).coerceAtMost(now)
+                }
+                ClotubeApp.updateCachedBearerToken(session.accessToken, "BYOC", estimatedIssuedAtMs)
                 return@withLock session.accessToken
             }
 
             if (session.refreshToken.isBlank()) {
-                Log.w(TAG, "No refresh token stored in BYOC session. Returning existing access token.")
-                return@withLock session.accessToken
+                val isStillValid = !forceRefresh &&
+                    session.accessToken.isNotBlank() &&
+                    (now < session.expiresAtMs - 60_000L)
+                if (isStillValid) {
+                    Log.w(TAG, "No refresh token stored in BYOC session; returning unexpired token (source=BYOC)")
+                    return@withLock session.accessToken
+                }
+                Log.w(TAG, "No refresh token stored in BYOC session and token is expired/forced. Clearing cached token.")
+                ClotubeApp.clearCachedBearerToken()
+                ByocConfigManager.saveSession(context, session.copy(accessToken = "", expiresAtMs = 0L))
+                return@withLock ""
             }
 
             val config = ByocConfigManager.configFlow.value
             if (!config.isEnabled || config.clientId.isBlank()) {
+                ClotubeApp.clearCachedBearerToken()
                 return@withLock ""
             }
 
@@ -491,13 +543,23 @@ object ByocOAuthManager {
                 .build()
 
             try {
-                httpClient.newCall(request).execute().use { response ->
+                executeCancellable(request).use { response ->
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
-                        Log.e(TAG, "Failed to refresh BYOC token: HTTP ${response.code} - $body")
-                        if (body.contains("invalid_grant", ignoreCase = true)) {
-                            Log.w(TAG, "BYOC refresh token is invalid or revoked (invalid_grant). Clearing session.")
-                            ByocConfigManager.clearSession(context)
+                        val isInvalidGrant = body.contains("invalid_grant", ignoreCase = true)
+                        val errorCode = runCatching {
+                            JsonParser.parseString(body).asJsonObject.get("error")?.asString
+                        }.getOrNull().orEmpty()
+                        Log.e(TAG, "BYOC token refresh failed: source=BYOC status=${response.code} error=$errorCode invalidGrant=$isInvalidGrant")
+                        if (isInvalidGrant || response.code == 400 || response.code == 401) {
+                            ClotubeApp.clearCachedBearerToken()
+                            if (isInvalidGrant) {
+                                Log.w(TAG, "BYOC refresh token revoked (invalid_grant). Clearing session.")
+                                ByocConfigManager.clearSession(context)
+                            } else {
+                                Log.w(TAG, "BYOC token refresh returned HTTP ${response.code}. Clearing stale cached access token.")
+                                ByocConfigManager.saveSession(context, session.copy(accessToken = "", expiresAtMs = 0L))
+                            }
                         }
                         return@withLock ""
                     }
@@ -508,19 +570,22 @@ object ByocOAuthManager {
                     val newRefreshToken = json.get("refresh_token")?.asString?.takeIf { it.isNotBlank() }
 
                     if (newAccessToken.isNotBlank()) {
+                        val refreshedAtMs = System.currentTimeMillis()
                         val updatedSession = session.copy(
                             accessToken = newAccessToken,
                             refreshToken = newRefreshToken ?: session.refreshToken,
-                            expiresAtMs = System.currentTimeMillis() + (expiresIn * 1000L)
+                            expiresAtMs = refreshedAtMs + (expiresIn * 1000L)
                         )
                         ByocConfigManager.saveSession(context, updatedSession)
-                        Log.i(TAG, "Successfully refreshed BYOC access token (expires in ${expiresIn}s)")
+                        ClotubeApp.updateCachedBearerToken(newAccessToken, "BYOC", refreshedAtMs)
+                        Log.i(TAG, "BYOC token refresh succeeded: source=BYOC status=${response.code} expiresIn=${expiresIn}s ageSec=0")
                         return@withLock newAccessToken
                     }
+                    Log.w(TAG, "BYOC token refresh returned empty access_token: source=BYOC status=${response.code}")
                     ""
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Exception during BYOC token refresh: ${e.message}", e)
+                Log.e(TAG, "BYOC token refresh exception: source=BYOC type=${e.javaClass.simpleName} msg=${e.message}")
                 ""
             }
         }
