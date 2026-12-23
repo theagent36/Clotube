@@ -19,6 +19,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.math.abs
 
 /**
  * Ultra-thin, sleek, and minimalist cinema video progress scrubber.
@@ -37,6 +39,7 @@ fun SlickVideoScrubber(
     onScrubbing: (Float) -> Unit,
     onScrubEnd: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    onScrubCancel: () -> Unit = {},
     bufferedFraction: Float = 0f,
     activeColor: Color = Color(0xFF2F80ED),
     inactiveColor: Color = Color.White.copy(alpha = 0.20f),
@@ -63,32 +66,77 @@ fun SlickVideoScrubber(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    down.consume()
                     val width = size.width.toFloat()
-                    if (width > 0f) {
-                        var currentFrac = (down.position.x / width).coerceIn(0f, 1f)
-                        onScrubStart()
-                        onScrubbing(currentFrac)
-                        val pointerId = down.id
-                        try {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                // If all pointers lifted, finish scrubbing immediately
-                                if (event.changes.none { it.pressed }) {
+                    if (width <= 0f) return@awaitEachGesture
+
+                    val pointerId = down.id
+                    val downPos = down.position
+                    val touchSlop = viewConfiguration.touchSlop
+                    var currentFrac = (downPos.x / width).coerceIn(0f, 1f)
+                    var isHorizontalDrag = false
+                    var didStartScrub = false
+                    var gestureRejected = false
+                    var committed = false
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.any { it.isConsumed && it.id != pointerId }) {
+                                gestureRejected = true
+                                break
+                            }
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                            if (change == null) {
+                                break
+                            }
+                            if (!change.pressed) {
+                                if (change.isConsumed || gestureRejected) {
                                     break
                                 }
-                                val change = event.changes.firstOrNull { it.id == pointerId }
-                                if (change == null || !change.pressed) {
-                                    change?.consume()
+                                if (isHorizontalDrag) {
+                                    currentFrac = (change.position.x / width).coerceIn(0f, 1f)
+                                    committed = true
+                                } else if (!down.isConsumed) {
+                                    // Genuine tap-to-seek before hitting touchSlop
+                                    currentFrac = (downPos.x / width).coerceIn(0f, 1f)
+                                    didStartScrub = true
+                                    onScrubStart()
+                                    onScrubbing(currentFrac)
+                                    committed = true
+                                }
+                                break
+                            }
+
+                            val dx = change.position.x - downPos.x
+                            val dy = change.position.y - downPos.y
+                            if (!isHorizontalDrag) {
+                                if (abs(dy) >= touchSlop && abs(dy) > abs(dx)) {
+                                    // Vertical swipe (e.g., OS swipe-up/minimize): do not consume
+                                    gestureRejected = true
                                     break
                                 }
+                                if (abs(dx) >= touchSlop && abs(dx) > abs(dy) * 1.2f) {
+                                    isHorizontalDrag = true
+                                    didStartScrub = true
+                                    change.consume()
+                                    currentFrac = (change.position.x / width).coerceIn(0f, 1f)
+                                    onScrubStart()
+                                    onScrubbing(currentFrac)
+                                }
+                            } else {
                                 change.consume()
                                 currentFrac = (change.position.x / width).coerceIn(0f, 1f)
                                 onScrubbing(currentFrac)
                             }
-                        } finally {
-                            // Guaranteed execution: never leaves isScrubbing stuck in true
+                        }
+                    } catch (e: CancellationException) {
+                        committed = false
+                        throw e
+                    } finally {
+                        if (committed) {
                             onScrubEnd(currentFrac)
+                        } else if (didStartScrub) {
+                            onScrubCancel()
                         }
                     }
                 }

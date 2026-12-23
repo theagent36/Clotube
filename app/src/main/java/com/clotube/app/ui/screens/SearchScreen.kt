@@ -285,6 +285,61 @@ fun SearchScreen(
     var targetForBookmarkSheet by remember { mutableStateOf<GlobalSearchResult?>(null) }
     var targetForExternalSheet by remember { mutableStateOf<GlobalSearchResult?>(null) }
 
+    fun openMovieTitleDetail(item: GlobalSearchResult, matchedMovie: Movie? = null) {
+        val resolvedImdb = when {
+            item.id.startsWith("imdb_") -> item.id.removePrefix("imdb_")
+            item.id.startsWith("tt") -> item.id
+            else -> ""
+        }
+        val resolvedTmdb = when {
+            item.id.startsWith("tmdb_movie_") -> item.id.removePrefix("tmdb_movie_").toIntOrNull()
+            item.id.startsWith("tmdb_tv_") -> item.id.removePrefix("tmdb_tv_").toIntOrNull()
+            else -> null
+        }
+        val resolvedDriveMovieId = matchedMovie?.id
+            ?: item.driveMovie?.id
+            ?: if (item.isInDrive &&
+                item.mediaType == WatchlistMediaType.MOVIE &&
+                !item.id.startsWith("tmdb_") &&
+                !item.id.startsWith("imdb_")
+            ) item.id else ""
+        val resolvedPoster = item.posterUrl.ifBlank { matchedMovie?.thumbnailUrl.orEmpty() }
+        val resolvedBackdrop = item.backdropUrl.ifBlank { resolvedPoster }
+        if (onOpenTitleDetailWithOverview != null) {
+            onOpenTitleDetailWithOverview(
+                item.title,
+                WatchlistMediaType.MOVIE,
+                resolvedImdb,
+                resolvedTmdb,
+                item.year,
+                resolvedPoster,
+                resolvedBackdrop,
+                resolvedDriveMovieId,
+                "",
+                item.overview
+            )
+        } else if (onOpenTitleDetail != null) {
+            onOpenTitleDetail(
+                item.title,
+                WatchlistMediaType.MOVIE,
+                resolvedImdb,
+                resolvedTmdb,
+                item.year,
+                resolvedPoster,
+                resolvedBackdrop,
+                resolvedDriveMovieId,
+                ""
+            )
+        } else if (matchedMovie != null || item.isInDrive) {
+            val m = matchedMovie
+                ?: effectiveMovies.find { it.id == item.id }
+                ?: Movie(id = item.id, title = item.title, thumbnailUrl = item.posterUrl)
+            onMovieSelected(m)
+        } else {
+            targetForExternalSheet = item
+        }
+    }
+
     // Compute filtered and sorted result list
     val filteredResults = remember(
         searchResults,
@@ -1036,10 +1091,7 @@ fun SearchScreen(
                                             ?: Series(id = item.id, title = item.title, posterUrl = item.posterUrl)
                                         onSeriesSelected(s)
                                     } else {
-                                        val m = matchedDriveMovie
-                                            ?: effectiveMovies.find { it.id == item.id }
-                                            ?: Movie(id = item.id, title = item.title, thumbnailUrl = item.posterUrl)
-                                        onMovieSelected(m)
+                                        openMovieTitleDetail(item, matchedDriveMovie)
                                     }
                                 },
                                 onBookmarkClick = {
@@ -1087,7 +1139,11 @@ fun SearchScreen(
                                     if (item.overview.isNotBlank()) {
                                         OnlineMetadataResolver.seedOverviewHint(item.title, item.mediaType, item.overview)
                                     }
-                                    targetForExternalSheet = item
+                                    if (item.mediaType == WatchlistMediaType.MOVIE) {
+                                        openMovieTitleDetail(item, item.driveMovie)
+                                    } else {
+                                        targetForExternalSheet = item
+                                    }
                                 },
                                 onBookmarkClick = {
                                     if (rawQuery.trim().length >= 2) {

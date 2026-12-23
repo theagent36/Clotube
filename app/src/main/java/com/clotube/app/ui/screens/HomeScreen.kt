@@ -350,6 +350,29 @@ fun HomeScreen(
         }
     }
 
+    fun openMovieTitleDetail(movie: VideoItem) {
+        if (onOpenTitleDetail != null) {
+            val title = movie.displayTitle.ifBlank { movie.title }
+            val year = extractYearFromTitle(title).orEmpty()
+            val posterUrl = movie.thumbnailUrl.orEmpty()
+            onOpenTitleDetail(
+                title,
+                WatchlistMediaType.MOVIE,
+                "",
+                null,
+                year,
+                posterUrl,
+                "",
+                movie.id,
+                ""
+            )
+        } else if (onPlayMovie != null) {
+            onPlayMovie(movie.id)
+        } else {
+            onVideoSelected(movie)
+        }
+    }
+
     movieToDeleteOffline?.let { targetMovie ->
         AlertDialog(
             onDismissRequest = { movieToDeleteOffline = null },
@@ -578,8 +601,7 @@ fun HomeScreen(
                             contentPadding = PaddingValues(bottom = paddingValues.calculateBottomPadding())
                         )
                     } else {
-            val searchQuery = uiState.searchQuery.trim()
-            val rawMovies = uiState.filteredVideos
+            val rawMovies = uiState.moviesList
             val displayMovies = remember(rawMovies) {
                 val seenIds = HashSet<String>()
                 rawMovies.filter { movie ->
@@ -602,18 +624,10 @@ fun HomeScreen(
                 }
             }
             val rawSeries = uiState.tvSeriesList
-            val displaySeries = remember(rawSeries, searchQuery) {
-                val filtered = if (searchQuery.isBlank()) {
-                    rawSeries
-                } else {
-                    rawSeries.filter {
-                        it.title.contains(searchQuery, ignoreCase = true) ||
-                        it.genre.contains(searchQuery, ignoreCase = true)
-                    }
-                }
+            val displaySeries = remember(rawSeries) {
                 val seenIds = HashSet<String>()
                 val seenNorms = HashSet<String>()
-                filtered.filter { series ->
+                rawSeries.filter { series ->
                     val norm = WatchlistManager.normalizeTitle(series.title)
                     val idAdded = seenIds.add(series.id)
                     val normAdded = norm.isBlank() || seenNorms.add(norm)
@@ -695,14 +709,10 @@ fun HomeScreen(
                             // Full-screen 3-column Grid of All Movies (Continue Watching hidden)
                             if (displayMovies.isEmpty() && !uiState.isInitialLoading && !uiState.isLoading) {
                                 CatalogEmptyView(
-                                    title = if (searchQuery.isNotBlank()) "No Matching Movies Found" else "No Movies Found",
-                                    subtitle = if (searchQuery.isNotBlank()) {
-                                        "No movies found matching \"$searchQuery\". Try searching by title or genre tag."
-                                    } else {
-                                        "Place movie files inside Google Drive > 'Movies' folder."
-                                    },
-                                    isSearchActive = searchQuery.isNotBlank(),
-                                    onClearSearch = { viewModel.onSearchQueryChanged("") },
+                                    title = "No Movies Found",
+                                    subtitle = "Place movie files inside Google Drive > 'Movies' folder.",
+                                    isSearchActive = false,
+                                    onClearSearch = {},
                                     onRefresh = { viewModel.refreshCatalog(forceSync = true) },
                                     onChooseMovies = {
                                         coroutineScope.launch {
@@ -810,13 +820,7 @@ fun HomeScreen(
                                                     ) { movie ->
                                                         MoviePosterCard(
                                                             movie = movie,
-                                                            onClick = {
-                                                                if (onPlayMovie != null) {
-                                                                    onPlayMovie(movie.id)
-                                                                } else {
-                                                                    onVideoSelected(movie)
-                                                                }
-                                                            },
+                                                            onClick = { openMovieTitleDetail(movie) },
                                                             modifier = Modifier.fillMaxWidth(),
                                                             downloadStatus = allDownloadRecords[movie.id]?.status,
                                                             downloadProgress = allDownloadRecords[movie.id]?.progressFraction ?: 0f,
@@ -838,13 +842,7 @@ fun HomeScreen(
                                             ) { movie ->
                                                 MoviePosterCard(
                                                     movie = movie,
-                                                    onClick = {
-                                                        if (onPlayMovie != null) {
-                                                            onPlayMovie(movie.id)
-                                                        } else {
-                                                            onVideoSelected(movie)
-                                                        }
-                                                    },
+                                                    onClick = { openMovieTitleDetail(movie) },
                                                     modifier = Modifier.fillMaxWidth(),
                                                     downloadStatus = allDownloadRecords[movie.id]?.status,
                                                     downloadProgress = allDownloadRecords[movie.id]?.progressFraction ?: 0f,
@@ -861,14 +859,10 @@ fun HomeScreen(
                             // Full-screen Cinematic List of All TV Series (Continue Watching hidden)
                             if (displaySeries.isEmpty() && !uiState.isInitialLoading && !uiState.isLoading) {
                                 CatalogEmptyView(
-                                    title = if (searchQuery.isNotBlank()) "No Matching Series Found" else "No Series Found",
-                                    subtitle = if (searchQuery.isNotBlank()) {
-                                        "No series found matching \"$searchQuery\". Try searching by title or genre tag."
-                                    } else {
-                                        "Place series folders inside Google Drive > 'Series' folder."
-                                    },
-                                    isSearchActive = searchQuery.isNotBlank(),
-                                    onClearSearch = { viewModel.onSearchQueryChanged("") },
+                                    title = "No Series Found",
+                                    subtitle = "Place series folders inside Google Drive > 'Series' folder.",
+                                    isSearchActive = false,
+                                    onClearSearch = {},
                                     onRefresh = { viewModel.refreshCatalog(forceSync = true) },
                                     onChooseMovies = {
                                         coroutineScope.launch {
@@ -971,7 +965,7 @@ fun HomeScreen(
                                         onWatchFeaturedMovie = { featuredMovie ->
                                             val videoItem = uiState.moviesList.firstOrNull { it.id == featuredMovie.id }
                                                 ?: featuredMovie.toVideoItem()
-                                            if (onPlayMovie != null) onPlayMovie(featuredMovie.id) else onVideoSelected(videoItem)
+                                            openMovieTitleDetail(videoItem)
                                         },
                                         onOpenFeaturedSeries = { featuredSeries ->
                                             if (onNavigateToSeriesDetail != null) {
@@ -1018,13 +1012,7 @@ fun HomeScreen(
                                                         ) { movie ->
                                                             MovieCard(
                                                                 movie = movie,
-                                                                onClick = {
-                                                                    if (onPlayMovie != null) {
-                                                                        onPlayMovie(movie.id)
-                                                                    } else {
-                                                                        onVideoSelected(movie)
-                                                                    }
-                                                                },
+                                                                onClick = { openMovieTitleDetail(movie) },
                                                                 modifier = Modifier.width(220.dp),
                                                                 downloadStatus = allDownloadRecords[movie.id]?.status,
                                                                 downloadProgress = allDownloadRecords[movie.id]?.progressFraction ?: 0f,
@@ -1056,13 +1044,7 @@ fun HomeScreen(
                                                 ) { movie ->
                                                     MovieCard(
                                                         movie = movie,
-                                                        onClick = {
-                                                            if (onPlayMovie != null) {
-                                                                onPlayMovie(movie.id)
-                                                            } else {
-                                                                onVideoSelected(movie)
-                                                            }
-                                                        },
+                                                        onClick = { openMovieTitleDetail(movie) },
                                                         modifier = Modifier.width(220.dp),
                                                         downloadStatus = allDownloadRecords[movie.id]?.status,
                                                         downloadProgress = allDownloadRecords[movie.id]?.progressFraction ?: 0f,
@@ -1108,14 +1090,10 @@ fun HomeScreen(
                                 if (displayMovies.isEmpty() && displaySeries.isEmpty() && !uiState.isInitialLoading && !uiState.isLoading) {
                                     item(key = "home_empty_view") {
                                         CatalogEmptyView(
-                                            title = if (searchQuery.isNotBlank()) "No Matching Media Found" else "Dedicated Folders Empty",
-                                            subtitle = if (searchQuery.isNotBlank()) {
-                                                "No movies or series found matching \"$searchQuery\". Try searching by title or genre tag."
-                                            } else {
-                                                "Clotube enforces strict folder isolation. Place movie files inside Google Drive > 'Movies', and series folders inside Google Drive > 'Series'. Personal videos elsewhere in Drive are never accessed."
-                                            },
-                                            isSearchActive = searchQuery.isNotBlank(),
-                                            onClearSearch = { viewModel.onSearchQueryChanged("") },
+                                            title = "Dedicated Folders Empty",
+                                            subtitle = "Clotube enforces strict folder isolation. Place movie files inside Google Drive > 'Movies', and series folders inside Google Drive > 'Series'. Personal videos elsewhere in Drive are never accessed.",
+                                            isSearchActive = false,
+                                            onClearSearch = {},
                                             onRefresh = { viewModel.refreshCatalog(forceSync = true) },
                                             onChooseMovies = {
                                                 coroutineScope.launch {

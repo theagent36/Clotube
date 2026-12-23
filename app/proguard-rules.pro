@@ -27,6 +27,7 @@
 -keep class com.clotube.app.media.** { *; }
 -keep class com.clotube.app.viewmodel.** { *; }
 -keep class com.clotube.app.sync.** { *; }
+-keep class com.clotube.app.network.** { *; }
 
 # 2. Kotlin Metadata, Gson & JSON Reflection Protection
 -keepattributes Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations, *Annotation*

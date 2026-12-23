@@ -402,6 +402,21 @@ fun ClotubeNavHost(
                     onSeriesSelected = { series ->
                         navController.navigate(NavRoutes.seriesDetailRoute(series.id, autoPlayEpisodeId = null))
                     },
+                    onOpenTitleDetail = { title, mediaType, imdbId, tmdbId, year, posterUrl, backdropUrl, driveMovieId, driveSeriesId ->
+                        navController.navigate(
+                            NavRoutes.titleDetailRoute(
+                                title = title,
+                                mediaType = mediaType,
+                                imdbId = imdbId,
+                                tmdbId = tmdbId,
+                                year = year,
+                                posterUrl = posterUrl,
+                                backdropUrl = backdropUrl,
+                                driveMovieId = driveMovieId,
+                                driveSeriesId = driveSeriesId
+                            )
+                        )
+                    },
                     onOpenTitleDetailWithOverview = { title, mediaType, imdbId, tmdbId, year, posterUrl, backdropUrl, driveMovieId, driveSeriesId, overview ->
                         navController.navigate(
                             NavRoutes.titleDetailRoute(
@@ -525,6 +540,21 @@ fun ClotubeNavHost(
                     },
                     onSeriesSelected = { series ->
                         navController.navigate(NavRoutes.seriesDetailRoute(series.id))
+                    },
+                    onOpenTitleDetail = { title, mediaType, imdbId, tmdbId, year, posterUrl, backdropUrl, driveMovieId, driveSeriesId ->
+                        navController.navigate(
+                            NavRoutes.titleDetailRoute(
+                                title = title,
+                                mediaType = mediaType,
+                                imdbId = imdbId,
+                                tmdbId = tmdbId,
+                                year = year,
+                                posterUrl = posterUrl,
+                                backdropUrl = backdropUrl,
+                                driveMovieId = driveMovieId,
+                                driveSeriesId = driveSeriesId
+                            )
+                        )
                     }
                 )
             }

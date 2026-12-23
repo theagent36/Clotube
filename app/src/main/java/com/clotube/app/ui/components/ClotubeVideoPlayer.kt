@@ -10,6 +10,7 @@ import android.graphics.RenderEffect
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
@@ -41,6 +42,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -49,12 +51,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.mandatorySystemGestures
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -135,6 +140,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -219,6 +226,8 @@ import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 // Media3 C track type / index constants (avoids shadowing by local androidx.media3.common.C stub)
@@ -403,10 +412,16 @@ private const val TOKEN_MAX_AGE_FOR_LOAD_MS = 45 * 60_000L
 private const val TOKEN_MAX_AGE_FOR_STALL_REFRESH_MS = 35 * 60_000L
 private const val INITIAL_STALL_TIMEOUT_MS = 15_000L
 private const val MID_PLAYBACK_STALL_TIMEOUT_MS = 15_000L
+private const val WATCHDOG_ACTIVE_BYTE_GRACE_MS = 8_000L
+private const val WATCHDOG_DEAD_SOCKET_TIMEOUT_MS = 15_000L
+private const val WATCHDOG_HARD_CAP_TIMEOUT_MS = 90_000L
+private const val WATCHDOG_DEFER_LOG_INTERVAL_MS = 10_000L
 private const val WATCHDOG_POLL_INTERVAL_MS = 1_000L
 private const val BUFFER_GROWTH_PROGRESS_MS = 500L
 private const val CONTINUOUS_PROGRESS_RESET_MS = 10_000L
 private const val MAX_STALL_ATTEMPTS = 3
+
+private val hdrHwExtractorMediaIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
 @androidx.annotation.Keep
 private class EpisodeFallbackState {
@@ -569,8 +584,11 @@ fun ClotubeVideoPlayer(
         val downloadRepository = remember(movieContext) { com.clotube.app.data.DownloadRepository(movieContext) }
         val fileSizeMap = remember { ConcurrentHashMap<String, Long>() }
         SideEffect {
-            if (movie.sizeBytes >= 65_536L) {
-                fileSizeMap[movie.id] = movie.sizeBytes
+            val knownSize = movie.sizeBytes.takeIf { it >= 65_536L }
+                ?: viewModel.getMovieById(movie.id)?.sizeBytes?.takeIf { it >= 65_536L }
+            if (knownSize != null) {
+                fileSizeMap[movie.id] = knownSize
+                DriveBlockCache.recordGlobalLearnedTotalSize("drive:${movie.id}", knownSize)
             }
         }
 
@@ -580,7 +598,10 @@ fun ClotubeVideoPlayer(
             buildStreamOkHttpClientForPlayer(viewModel, streamDiagnostics)
         }
         val fileSizeLookup: (String) -> Long? = remember {
-            { fileId -> fileSizeMap[fileId]?.takeIf { it > 0L } }
+            { fileId ->
+                fileSizeMap[fileId]?.takeIf { it > 0L }
+                    ?: DriveBlockCache.getGlobalLearnedTotalSize("drive:$fileId").takeIf { it > 0L }
+            }
         }
         val decoderManager = remember { DecoderManager() }
         val exoPlayer = remember(movieContext) {
@@ -902,7 +923,10 @@ fun ClotubeVideoPlayer(
         buildStreamOkHttpClientForPlayer(viewModel, streamDiagnostics)
     }
     val fileSizeLookup: (String) -> Long? = remember {
-        { fileId -> fileSizeMap[fileId]?.takeIf { it > 0L } }
+        { fileId ->
+            fileSizeMap[fileId]?.takeIf { it > 0L }
+                ?: DriveBlockCache.getGlobalLearnedTotalSize("drive:$fileId").takeIf { it > 0L }
+        }
     }
     val decoderManager = remember { DecoderManager() }
     val exoPlayer = remember(appContext) {
@@ -1229,6 +1253,7 @@ private class ClotubeMedia3Callbacks(
 )
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ClotubeMedia3Player(
     engine: ClotubeMedia3Engine,
@@ -1453,6 +1478,7 @@ private fun ClotubeMedia3Player(
     var activeMediaUri by remember(exoPlayer) { mutableStateOf<Uri?>(null) }
     var activeMediaItem by remember(exoPlayer) { mutableStateOf<MediaItem?>(null) }
     var activeResumePosMs by remember(exoPlayer) { mutableLongStateOf(effectiveStartPositionMs) }
+    var hasAppliedResumeSeek by remember(mediaId) { mutableStateOf(effectiveStartPositionMs <= 3_000L) }
     val fallbackState = remember(mediaId) { EpisodeFallbackState() }
     val currentFallbackState by rememberUpdatedState(fallbackState)
     var hasLoggedFirstReady by remember(exoPlayer) { mutableStateOf(false) }
@@ -1709,7 +1735,7 @@ private fun ClotubeMedia3Player(
 
         try {
             if (evictConnections && engine.okHttpClient != null) {
-                ClotubeMedia3Factory.evictStaleConnections(engine.okHttpClient)
+                ClotubeMedia3Factory.evictStaleConnections(engine.okHttpClient, reason = if (cancelWatchdog) "reload" else "watchdog")
             }
             if (forceTokenRefresh) {
                 val freshToken = withContext(Dispatchers.IO) {
@@ -1744,7 +1770,8 @@ private fun ClotubeMedia3Player(
             val baseSource = ClotubeMedia3Factory.createProgressiveMediaSource(
                 item = item,
                 dataSourceFactory = activeDataSourceFactory(bypassCache),
-                useFfmpegExtractor = !currentFallbackState.usedExtractorFallback
+                useFfmpegExtractor = !currentFallbackState.usedExtractorFallback,
+                fileSizeLookup = engine.fileSizeLookup
             )
             val source = wrapWithLoadedExternalSubtitle(baseSource)
             withContext(Dispatchers.Main) {
@@ -1802,6 +1829,20 @@ private fun ClotubeMedia3Player(
             hasRenderedFirstFrame = { isFirstFrameRendered }
         ) {
             if (pendingReloadOnReconnect || (isFirstFrameRendered && userIntendedToPlay && !hasEnded && !hasTerminalError)) {
+                val blockCache = engine.blockCache
+                val lastByteElapsed = blockCache?.lastProgressElapsedMs ?: 0L
+                val lastByteAgoMs = if (lastByteElapsed > 0L) {
+                    (SystemClock.elapsedRealtime() - lastByteElapsed).coerceAtLeast(0L)
+                } else {
+                    Long.MAX_VALUE
+                }
+                if (!pendingReloadOnReconnect && blockCache != null && lastByteAgoMs < WATCHDOG_ACTIVE_BYTE_GRACE_MS) {
+                    Log.i(
+                        ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                        "NETWORK_HANDOVER_DEFER lastByteAgoMs=$lastByteAgoMs isPlaying=${exoPlayer.isPlaying}"
+                    )
+                    return@NetworkMonitor
+                }
                 pendingReloadOnReconnect = false
                 stallExhausted = false
                 stallAttempts = 0
@@ -1825,11 +1866,17 @@ private fun ClotubeMedia3Player(
             var lastProgressWallMs = System.currentTimeMillis()
             var lastObservedPosMs = exoPlayer.safePositionMs()
             var lastObservedTotalBufMs = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
+            var lastObservedBytesFetched = engine.blockCache?.totalBytesFetched ?: 0L
+            var lastDeferLogElapsedMs = 0L
             var continuousAdvanceBasePosMs = -1L
 
             while (isActive && userIntendedToPlay && isScreenVisible() && !isPlayerDisposed && !hasEnded && !isPlaybackEnded && !stallExhausted) {
                 delay(WATCHDOG_POLL_INTERVAL_MS)
                 val now = System.currentTimeMillis()
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val blockCache = engine.blockCache
+                val curBytesFetched = blockCache?.totalBytesFetched ?: 0L
+                val lastByteElapsed = blockCache?.lastProgressElapsedMs ?: 0L
                 val pos = exoPlayer.safePositionMs()
                 val totalBuf = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
                 val pbState = exoPlayer.playbackState
@@ -1858,6 +1905,8 @@ private fun ClotubeMedia3Player(
                     }
                     lastObservedPosMs = pos
                     lastObservedTotalBufMs = totalBuf
+                    lastObservedBytesFetched = curBytesFetched
+                    lastDeferLogElapsedMs = 0L
                     lastProgressWallMs = now
                     continue
                 }
@@ -1867,6 +1916,8 @@ private fun ClotubeMedia3Player(
                     lastProgressWallMs = 0L
                     lastObservedPosMs = pos
                     lastObservedTotalBufMs = totalBuf
+                    lastObservedBytesFetched = curBytesFetched
+                    lastDeferLogElapsedMs = 0L
                     if (!currentlyPlaying) continuousAdvanceBasePosMs = -1L
                     continue
                 }
@@ -1875,6 +1926,8 @@ private fun ClotubeMedia3Player(
                 val bufGrew = lastObservedTotalBufMs >= 0L && totalBuf >= lastObservedTotalBufMs + BUFFER_GROWTH_PROGRESS_MS
                 if (lastProgressWallMs == 0L || posAdvanced || bufGrew) {
                     lastProgressWallMs = now
+                    lastObservedBytesFetched = curBytesFetched
+                    lastDeferLogElapsedMs = 0L
                     if (posAdvanced || lastObservedPosMs < 0L) lastObservedPosMs = pos
                     if (bufGrew || lastObservedTotalBufMs < 0L) lastObservedTotalBufMs = totalBuf
                     continue
@@ -1883,6 +1936,32 @@ private fun ClotubeMedia3Player(
                 val stalledForMs = now - lastProgressWallMs
                 val thresholdMs = if (!isFirstFrameRendered) INITIAL_STALL_TIMEOUT_MS else MID_PLAYBACK_STALL_TIMEOUT_MS
                 if (stalledForMs < thresholdMs) continue
+
+                val bytesDelta = (curBytesFetched - lastObservedBytesFetched).coerceAtLeast(0L)
+                val hasByteTimestamp = blockCache != null && lastByteElapsed > 0L
+                val lastByteAgoMs = if (hasByteTimestamp) (nowElapsed - lastByteElapsed).coerceAtLeast(0L) else -1L
+                val deadSocket = if (hasByteTimestamp) {
+                    lastByteAgoMs >= WATCHDOG_DEAD_SOCKET_TIMEOUT_MS
+                } else {
+                    stalledForMs >= WATCHDOG_DEAD_SOCKET_TIMEOUT_MS
+                }
+                val hardCapHit = stalledForMs >= WATCHDOG_HARD_CAP_TIMEOUT_MS && totalBuf < 500L
+
+                if (blockCache != null && !deadSocket && !hardCapHit) {
+                    if (lastDeferLogElapsedMs == 0L || nowElapsed - lastDeferLogElapsedMs >= WATCHDOG_DEFER_LOG_INTERVAL_MS) {
+                        lastDeferLogElapsedMs = nowElapsed
+                        val deferMsg = "WATCHDOG_DEFER posMs=$pos bufMs=$totalBuf bytesDelta=$bytesDelta lastByteAgoMs=$lastByteAgoMs state=$pbState"
+                        Log.i(BINGE_WATCHDOG_TAG, deferMsg)
+                        Log.i(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, deferMsg)
+                    }
+                    continue
+                }
+
+                val triggerReason = when {
+                    deadSocket -> "zero_bytes_15s"
+                    hardCapHit -> "hard_cap_90s"
+                    else -> "stall_timeout"
+                }
 
                 continuousAdvanceBasePosMs = -1L
                 val targetPos = pos.takeIf { it > 0L } ?: lastValidPositionMs.coerceAtLeast(activeResumePosMs)
@@ -1949,10 +2028,9 @@ private fun ClotubeMedia3Player(
                     bypassCacheForEpisode = true
                 }
 
-                Log.w(
-                    BINGE_WATCHDOG_TAG,
-                    "WATCHDOG_TRIGGER mediaId=$currentMediaId posMs=$targetPos bufferedMs=$totalBuf stalledForMs=$stalledForMs tokenAgeSec=$tokenAgeSec lastHttpCode=$lastHttpCode attempt=$nextAttempt useFfmpeg=${!currentFallbackState.usedExtractorFallback} bypassCache=$bypassCacheForEpisode refreshToken=$needTokenRefresh swVideo=$useSoftwareVideo"
-                )
+                val triggerMsg = "WATCHDOG_TRIGGER mediaId=$currentMediaId posMs=$targetPos bufMs=$totalBuf bytesDelta=$bytesDelta lastByteAgoMs=$lastByteAgoMs isSeekable=${exoPlayer.isCurrentMediaItemSeekable} reason=$triggerReason stalledForMs=$stalledForMs tokenAgeSec=$tokenAgeSec lastHttpCode=$lastHttpCode attempt=$nextAttempt useFfmpeg=${!currentFallbackState.usedExtractorFallback} bypassCache=$bypassCacheForEpisode refreshToken=$needTokenRefresh swVideo=$useSoftwareVideo"
+                Log.w(BINGE_WATCHDOG_TAG, triggerMsg)
+                Log.w(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, triggerMsg)
                 performReloadStream(
                     forceTokenRefresh = needTokenRefresh,
                     overridePositionMs = targetPos,
@@ -1964,6 +2042,8 @@ private fun ClotubeMedia3Player(
                 lastProgressWallMs = System.currentTimeMillis()
                 lastObservedPosMs = -1L
                 lastObservedTotalBufMs = -1L
+                lastObservedBytesFetched = engine.blockCache?.totalBytesFetched ?: 0L
+                lastDeferLogElapsedMs = 0L
             }
         }
         stallWatchdogJob = activeJob
@@ -1992,8 +2072,21 @@ private fun ClotubeMedia3Player(
                             hasLoggedFirstReady = true
                             Log.i(
                                 ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
-                                "STATE_READY mediaId=$currentMediaId isCurrentMediaItemSeekable=${exoPlayer.isCurrentMediaItemSeekable} duration=${exoPlayer.duration}"
+                                "STATE_READY mediaId=$currentMediaId useFfmpeg=${!currentFallbackState.usedExtractorFallback} isCurrentMediaItemSeekable=${exoPlayer.isCurrentMediaItemSeekable} duration=${exoPlayer.duration}"
                             )
+                        }
+                        if (!hasAppliedResumeSeek && activeResumePosMs > 3_000L && exoPlayer.isCurrentMediaItemSeekable) {
+                            val readyPos = exoPlayer.safePositionMs()
+                            if (readyPos < 2_000L) {
+                                Log.i(
+                                    ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                                    "RESUME_SEEK_ENFORCE mediaId=$currentMediaId targetMs=$activeResumePosMs curPos=$readyPos"
+                                )
+                                exoPlayer.seekTo(activeResumePosMs)
+                                currentPositionMs = activeResumePosMs
+                                lastValidPositionMs = maxOf(lastValidPositionMs, activeResumePosMs)
+                            }
+                            hasAppliedResumeSeek = true
                         }
                         if (!isScreenVisible()) {
                             exoPlayer.pause()
@@ -2139,6 +2232,11 @@ private fun ClotubeMedia3Player(
                     ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
                     "onPlayerError code=${error.errorCodeName} cause=${error.cause?.javaClass?.simpleName}:${error.cause?.message} useFfmpeg=${!state.usedExtractorFallback} isOffline=${!isRemoteUri} uri=$sanitizedUri"
                 )
+                val isHdrFfmpegReject = generateSequence<Throwable>(error) { it.cause }
+                    .any { it.message?.contains("HDR metadata", ignoreCase = true) == true }
+                if (isHdrFfmpegReject && currentMediaId.isNotBlank()) {
+                    hdrHwExtractorMediaIds.add(currentMediaId)
+                }
                 val isLocalFileError = !isRemoteUri && (
                     error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
                         error.errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION
@@ -2182,7 +2280,8 @@ private fun ClotubeMedia3Player(
                     val baseSource = ClotubeMedia3Factory.createProgressiveMediaSource(
                         item = item,
                         dataSourceFactory = activeDataSourceFactory(),
-                        useFfmpegExtractor = !state.usedExtractorFallback
+                        useFfmpegExtractor = !state.usedExtractorFallback,
+                        fileSizeLookup = engine.fileSizeLookup
                     )
                     val retrySource = wrapWithLoadedExternalSubtitle(baseSource)
                     exoPlayer.stop()
@@ -2207,7 +2306,7 @@ private fun ClotubeMedia3Player(
                     )
                     coroutineScope.launch {
                         if (engine.okHttpClient != null) {
-                            ClotubeMedia3Factory.evictStaleConnections(engine.okHttpClient)
+                            ClotubeMedia3Factory.evictStaleConnections(engine.okHttpClient, reason = "auth_io_retry")
                         }
                         val freshToken = withContext(Dispatchers.IO) {
                             effectiveTokenRefreshProvider.refreshAccessToken()?.takeIf { it.isNotBlank() }
@@ -2222,7 +2321,8 @@ private fun ClotubeMedia3Player(
                         val baseRetrySource = ClotubeMedia3Factory.createProgressiveMediaSource(
                             item = item,
                             dataSourceFactory = activeDataSourceFactory(),
-                            useFfmpegExtractor = !state.usedExtractorFallback
+                            useFfmpegExtractor = !state.usedExtractorFallback,
+                            fileSizeLookup = engine.fileSizeLookup
                         )
                         val retrySource = wrapWithLoadedExternalSubtitle(baseRetrySource)
                         exoPlayer.stop()
@@ -2248,7 +2348,8 @@ private fun ClotubeMedia3Player(
                     val baseFallbackSource = ClotubeMedia3Factory.createProgressiveMediaSource(
                         item = item,
                         dataSourceFactory = activeDataSourceFactory(),
-                        useFfmpegExtractor = false
+                        useFfmpegExtractor = false,
+                        fileSizeLookup = engine.fileSizeLookup
                     )
                     val fallbackSource = wrapWithLoadedExternalSubtitle(baseFallbackSource)
                     exoPlayer.stop()
@@ -2281,7 +2382,8 @@ private fun ClotubeMedia3Player(
                     val baseSource = ClotubeMedia3Factory.createProgressiveMediaSource(
                         item = item,
                         dataSourceFactory = activeDataSourceFactory(),
-                        useFfmpegExtractor = !state.usedExtractorFallback
+                        useFfmpegExtractor = !state.usedExtractorFallback,
+                        fileSizeLookup = engine.fileSizeLookup
                     )
                     val source = wrapWithLoadedExternalSubtitle(baseSource)
                     exoPlayer.stop()
@@ -2349,7 +2451,7 @@ private fun ClotubeMedia3Player(
                 val clientToClose = engine.okHttpClient
                 CoroutineScope(Dispatchers.IO).launch {
                     ClotubeMedia3Factory.cancelAllCalls(clientToClose)
-                    ClotubeMedia3Factory.evictStaleConnections(clientToClose)
+                    ClotubeMedia3Factory.evictStaleConnections(clientToClose, reason = "player_dispose")
                 }
             }
             runCatching { exoPlayer.stop() }
@@ -2360,6 +2462,10 @@ private fun ClotubeMedia3Player(
 
     // Load stream for active mediaId
     LaunchedEffect(mediaId) {
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
+        seekWatchdogJob?.cancel()
+        seekWatchdogJob = null
         lastObservedMediaId = mediaId
         resetUiState(effectiveStartPositionMs, fallbackDurationMs)
         fallbackState.reset()
@@ -2387,15 +2493,21 @@ private fun ClotubeMedia3Player(
 
         activeMediaUri = uri
         activeResumePosMs = resumePosMs.coerceAtLeast(0L)
+        hasAppliedResumeSeek = (activeResumePosMs <= 3_000L)
         currentPositionMs = activeResumePosMs
         lastValidPositionMs = activeResumePosMs
 
         val item = buildMediaItemWithSubtitles(mediaId, uri, currentExternalSubtitles)
         activeMediaItem = item
+        val skipFfmpegForHdr = mediaId in hdrHwExtractorMediaIds
+        if (skipFfmpegForHdr) {
+            fallbackState.usedExtractorFallback = true
+        }
         val mediaSource = ClotubeMedia3Factory.createProgressiveMediaSource(
             item = item,
             dataSourceFactory = activeDataSourceFactory(bypassCache = false),
-            useFfmpegExtractor = true
+            useFfmpegExtractor = !skipFfmpegForHdr,
+            fileSizeLookup = engine.fileSizeLookup
         )
 
         exoPlayer.stop()
@@ -2411,7 +2523,7 @@ private fun ClotubeMedia3Player(
         val fileSize = engine.fileSizeLookup?.invoke(mediaId) ?: -1L
         Log.i(
             ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
-            "LOAD_START mediaId=$mediaId resumeMs=$activeResumePosMs useFfmpeg=true tokenPresent=$tokenPresent tokenAgeSec=$tokenAgeSec offline=$isOffline fileSize=$fileSize"
+            "LOAD_START mediaId=$mediaId resumeMs=$activeResumePosMs useFfmpeg=${!skipFfmpegForHdr} tokenPresent=$tokenPresent tokenAgeSec=$tokenAgeSec offline=$isOffline fileSize=$fileSize"
         )
         exoPlayer.setMediaSource(mediaSource, activeResumePosMs)
         exoPlayer.setPlaybackSpeed(initialSpeed)
@@ -2559,9 +2671,14 @@ private fun ClotubeMedia3Player(
                     lastValidDurationMs = maxOf(lastValidDurationMs, dur)
                 }
                 if (!isSeeking && (!isBuffering || exoPlayer.isPlaying)) {
-                    if (pos > 0L || exoPlayer.isPlaying) {
+                    val awaitingResumeSeek = !hasAppliedResumeSeek && activeResumePosMs > 3_000L
+                    if (!awaitingResumeSeek && (pos > 0L || exoPlayer.isPlaying)) {
                         currentPositionMs = pos
                         if (pos > 0L) lastValidPositionMs = maxOf(lastValidPositionMs, pos)
+                    } else if (awaitingResumeSeek && pos >= 2_000L) {
+                        hasAppliedResumeSeek = true
+                        currentPositionMs = pos
+                        lastValidPositionMs = maxOf(lastValidPositionMs, pos)
                     }
                     if (exoPlayer.isPlaying && pos > 0L) {
                         isFirstFrameRendered = true
@@ -2696,7 +2813,8 @@ private fun ClotubeMedia3Player(
             val primarySource = ClotubeMedia3Factory.createProgressiveMediaSource(
                 item = item,
                 dataSourceFactory = dataSourceFactory,
-                useFfmpegExtractor = !currentFallbackState.usedExtractorFallback
+                useFfmpegExtractor = !currentFallbackState.usedExtractorFallback,
+                fileSizeLookup = engine.fileSizeLookup
             )
             val mergedSource = wrapWithLoadedExternalSubtitle(primarySource, localSub)
             val savedPos = exoPlayer.safePositionMs().takeIf { it > 0L } ?: lastValidPositionMs.coerceAtLeast(0L)
@@ -2824,6 +2942,10 @@ private fun ClotubeMedia3Player(
             accumulatedSeekTargetMs = -1L
 
             if (finalTarget >= 0L) {
+                Log.i(
+                    ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                    "SEEK_REQ targetMs=$finalTarget fromMs=${exoPlayer.safePositionMs()} seekable=${exoPlayer.isCurrentMediaItemSeekable}"
+                )
                 exoPlayer.seekTo(finalTarget)
                 currentPositionMs = finalTarget
                 lastValidPositionMs = finalTarget
@@ -2836,10 +2958,29 @@ private fun ClotubeMedia3Player(
 
             seekWatchdogJob?.cancel()
             seekWatchdogJob = coroutineScope.launch {
-                delay(4500)
-                if (isSeeking && !exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_BUFFERING) {
-                    Log.w(ClotubeMedia3Factory.MEDIA3_STREAM_TAG, "Seek stalled; reloading at ${finalTarget}ms")
+                val seekStartElapsed = SystemClock.elapsedRealtime()
+                while (isActive && isSeeking && !exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_BUFFERING) {
+                    delay(2_000L)
+                    if (!isActive || !isSeeking || exoPlayer.isPlaying || exoPlayer.playbackState != Player.STATE_BUFFERING) break
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val elapsedSinceSeek = nowElapsed - seekStartElapsed
+                    val blockCache = engine.blockCache
+                    val lastByteElapsed = blockCache?.lastProgressElapsedMs ?: 0L
+                    val lastByteAgoMs = if (blockCache != null && lastByteElapsed > 0L) {
+                        (nowElapsed - lastByteElapsed).coerceAtLeast(0L)
+                    } else {
+                        elapsedSinceSeek
+                    }
+                    val deadSocket = lastByteAgoMs >= WATCHDOG_DEAD_SOCKET_TIMEOUT_MS
+                    val hardCapHit = elapsedSinceSeek >= WATCHDOG_HARD_CAP_TIMEOUT_MS &&
+                        exoPlayer.totalBufferedDuration.coerceAtLeast(0L) < 500L
+                    if (!deadSocket && !hardCapHit) continue
+                    Log.w(
+                        ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+                        "WATCHDOG_TRIGGER seek_stalled posMs=$finalTarget lastByteAgoMs=$lastByteAgoMs elapsedMs=$elapsedSinceSeek reason=${if (deadSocket) "zero_bytes_15s" else "hard_cap_90s"}"
+                    )
                     softReloadAtPosition(finalTarget)
+                    break
                 }
             }
         }
@@ -2887,6 +3028,10 @@ private fun ClotubeMedia3Player(
             isPlaybackEnded = false
             hasEnded = false
         }
+        Log.i(
+            ClotubeMedia3Factory.MEDIA3_STREAM_TAG,
+            "SEEK_REQ targetMs=$safeTarget fromMs=${exoPlayer.safePositionMs()} seekable=${exoPlayer.isCurrentMediaItemSeekable}"
+        )
         exoPlayer.seekTo(safeTarget)
         if (!exoPlayer.isPlaying && userIntendedToPlay) {
             requestPlaybackAudioFocus()
@@ -2999,8 +3144,32 @@ private fun ClotubeMedia3Player(
         }
     }
 
+    var isPlayerAtScreenBottom by remember { mutableStateOf(false) }
+    val systemBottomInsetDp = with(density) {
+        WindowInsets.mandatorySystemGestures
+            .union(WindowInsets.navigationBarsIgnoringVisibility)
+            .only(WindowInsetsSides.Bottom)
+            .getBottom(density)
+            .toDp()
+    }
+    val needsBottomGestureClearance = currentFullscreen || isPlayerAtScreenBottom
+    val bottomClearanceDp = if (needsBottomGestureClearance) {
+        maxOf(systemBottomInsetDp, 28.dp) + 8.dp
+    } else {
+        0.dp
+    }
+
     BoxWithConstraints(
         modifier = modifier
+            .onGloballyPositioned { coordinates ->
+                val bottomPx = coordinates.boundsInWindow().bottom
+                val rootHeightPx = view.rootView.height.toFloat()
+                val thresholdPx = with(density) { 4.dp.toPx() }
+                val atBottom = rootHeightPx > 0f && bottomPx >= rootHeightPx - thresholdPx
+                if (isPlayerAtScreenBottom != atBottom) {
+                    isPlayerAtScreenBottom = atBottom
+                }
+            }
             .focusRequester(focusRequester)
             .focusable()
             .onPreviewKeyEvent { keyEvent ->
@@ -3048,9 +3217,11 @@ private fun ClotubeMedia3Player(
                 }
             }
             .background(Color.Black)
-            .pointerInput(maxVolume, currentFullscreen) {
+            .pointerInput(maxVolume, currentFullscreen, isPlayerAtScreenBottom, bottomClearanceDp) {
                 var isDragAllowed = false
-                val scrubberDeadZonePx = with(density) { if (currentFullscreen) 52.dp.toPx() else 40.dp.toPx() }
+                val scrubberDeadZonePx = with(density) {
+                    (if (needsBottomGestureClearance) bottomClearanceDp + 44.dp else 40.dp).toPx()
+                }
 
                 detectDragGestures(
                     onDragStart = { offset ->
@@ -3544,10 +3715,13 @@ private fun ClotubeMedia3Player(
                 }
 
                 // Bottom Timeline Scrubber Container (Inline [Current] [Scrubber] [Total / -Remaining])
-                val scrubberContainerPaddingModifier = if (currentFullscreen) {
-                    Modifier
-                        .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
-                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                val scrubberContainerPaddingModifier = if (needsBottomGestureClearance) {
+                    Modifier.padding(
+                        start = if (currentFullscreen) 20.dp else 14.dp,
+                        end = if (currentFullscreen) 20.dp else 14.dp,
+                        top = 4.dp,
+                        bottom = bottomClearanceDp
+                    )
                 } else {
                     Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
                 }
@@ -3628,36 +3802,95 @@ private fun ClotubeMedia3Player(
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = false)
                                         val currentWidth = size.width.toFloat()
-                                        if (currentWidth > 0f) {
-                                            resetInactivityTimer()
-                                            isDragging = true
-                                            lockSeekingWithSafetyTimeout()
-                                            dragFraction = (down.position.x / currentWidth).coerceIn(0f, 1f)
-                                        }
+                                        if (currentWidth <= 0f) return@awaitEachGesture
 
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val pointerChange = event.changes.firstOrNull { it.id == down.id } ?: break
-                                            if (!pointerChange.pressed) {
-                                                pointerChange.consume()
-                                                break
-                                            }
-                                            pointerChange.consume()
-                                            resetInactivityTimer()
-                                            val width = size.width.toFloat()
-                                            if (width > 0f) {
-                                                dragFraction = (pointerChange.position.x / width).coerceIn(0f, 1f)
-                                            }
-                                        }
+                                        val pointerId = down.id
+                                        val downPos = down.position
+                                        val touchSlop = viewConfiguration.touchSlop
+                                        var isHorizontalDrag = false
+                                        var didStartScrub = false
+                                        var gestureRejected = false
+                                        var committed = false
 
-                                        if (safeDurationMs > 0L) {
-                                            val targetMs = calculateSafeSeekTargetMs(dragFraction, safeDurationMs)
-                                            seekTo(targetMs)
-                                        } else {
-                                            unlockSeeking()
+                                        try {
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                if (event.changes.any { it.isConsumed && it.id != pointerId }) {
+                                                    gestureRejected = true
+                                                    break
+                                                }
+                                                val pointerChange = event.changes.firstOrNull { it.id == pointerId }
+                                                    ?: break
+                                                if (!pointerChange.pressed) {
+                                                    if (pointerChange.isConsumed || gestureRejected) {
+                                                        break
+                                                    }
+                                                    if (isHorizontalDrag) {
+                                                        val width = size.width.toFloat()
+                                                        if (width > 0f) {
+                                                            dragFraction = (pointerChange.position.x / width).coerceIn(0f, 1f)
+                                                        }
+                                                        committed = true
+                                                    } else if (!down.isConsumed) {
+                                                        // Genuine tap-to-seek before hitting touchSlop
+                                                        resetInactivityTimer()
+                                                        didStartScrub = true
+                                                        isDragging = true
+                                                        lockSeekingWithSafetyTimeout()
+                                                        dragFraction = (downPos.x / currentWidth).coerceIn(0f, 1f)
+                                                        committed = true
+                                                    }
+                                                    break
+                                                }
+
+                                                val dx = pointerChange.position.x - downPos.x
+                                                val dy = pointerChange.position.y - downPos.y
+                                                if (!isHorizontalDrag) {
+                                                    if (abs(dy) >= touchSlop && abs(dy) > abs(dx)) {
+                                                        // Vertical swipe (e.g., OS swipe-up/minimize): do not consume
+                                                        gestureRejected = true
+                                                        break
+                                                    }
+                                                    if (abs(dx) >= touchSlop && abs(dx) > abs(dy) * 1.2f) {
+                                                        isHorizontalDrag = true
+                                                        didStartScrub = true
+                                                        pointerChange.consume()
+                                                        resetInactivityTimer()
+                                                        isDragging = true
+                                                        lockSeekingWithSafetyTimeout()
+                                                        val width = size.width.toFloat()
+                                                        if (width > 0f) {
+                                                            dragFraction = (pointerChange.position.x / width).coerceIn(0f, 1f)
+                                                        }
+                                                    }
+                                                } else {
+                                                    pointerChange.consume()
+                                                    resetInactivityTimer()
+                                                    val width = size.width.toFloat()
+                                                    if (width > 0f) {
+                                                        dragFraction = (pointerChange.position.x / width).coerceIn(0f, 1f)
+                                                    }
+                                                }
+                                            }
+                                        } catch (e: CancellationException) {
+                                            committed = false
+                                            throw e
+                                        } finally {
+                                            if (committed) {
+                                                if (safeDurationMs > 0L) {
+                                                    val targetMs = calculateSafeSeekTargetMs(dragFraction, safeDurationMs)
+                                                    seekTo(targetMs)
+                                                } else {
+                                                    unlockSeeking()
+                                                }
+                                                isDragging = false
+                                                resetInactivityTimer()
+                                            } else if (didStartScrub) {
+                                                isDragging = false
+                                                unlockSeeking()
+                                                resetInactivityTimer()
+                                            }
                                         }
-                                        isDragging = false
-                                        resetInactivityTimer()
                                     }
                                 },
                             contentAlignment = Alignment.CenterStart
@@ -3834,7 +4067,14 @@ private fun ClotubeMedia3Player(
                             Modifier
                         }
                     )
-                    .padding(end = 16.dp, bottom = if (currentFullscreen) 80.dp else 76.dp)
+                    .padding(
+                        end = 16.dp,
+                        bottom = when {
+                            currentFullscreen -> maxOf(bottomClearanceDp + 44.dp, 80.dp)
+                            isPlayerAtScreenBottom -> maxOf(bottomClearanceDp + 44.dp, 76.dp)
+                            else -> 76.dp
+                        }
+                    )
             )
         }
 

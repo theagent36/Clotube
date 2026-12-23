@@ -3812,14 +3812,9 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onSearchQueryChanged(query: String) {
+        // Scoped strictly to SearchScreen (_searchQuery -> onlineSearchResults / globalSearchResults).
+        // Do NOT mutate _uiState.searchQuery or filter catalog/Home flows.
         _searchQuery.value = query
-        val currentState = _uiState.value
-        _uiState.update {
-            it.copy(
-                searchQuery = query,
-                filteredVideos = applyFilterAndSearch(currentState.moviesList, currentState.selectedFilter, query)
-            )
-        }
     }
 
     fun toggleSearchActive(active: Boolean) {
@@ -3980,18 +3975,13 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         return _uiState.value.accessToken ?: authRepository.accessToken.value
     }
 
-    private fun applyFilterAndSearch(list: List<VideoItem>, filter: String, query: String): List<VideoItem> {
-        val filtered = when (filter) {
+    private fun applyFilterAndSearch(list: List<VideoItem>, filter: String, @Suppress("UNUSED_PARAMETER") query: String): List<VideoItem> {
+        // Search query is strictly scoped to SearchScreen; catalog flows always stay unfiltered.
+        return when (filter) {
             "All" -> list
             "Movies" -> list
             "TV Series", "Series" -> list
             else -> list
-        }
-
-        if (query.isBlank()) return filtered
-        return filtered.filter {
-            it.title.contains(query, ignoreCase = true) ||
-            it.genre.contains(query, ignoreCase = true)
         }
     }
 

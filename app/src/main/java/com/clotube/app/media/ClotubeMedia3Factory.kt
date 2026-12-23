@@ -218,12 +218,12 @@ object ClotubeMedia3Factory {
     /**
      * Evicts idle/stale pooled sockets strictly on Dispatchers.IO.
      */
-    suspend fun evictStaleConnections(client: OkHttpClient) = withContext(Dispatchers.IO) {
+    suspend fun evictStaleConnections(client: OkHttpClient, reason: String = "unspecified") = withContext(Dispatchers.IO) {
         runCatching {
             client.connectionPool.evictAll()
-            Log.i(MEDIA3_STREAM_TAG, "Evicted stale OkHttp connections")
+            Log.i(MEDIA3_STREAM_TAG, "Evicted stale OkHttp connections reason=$reason")
         }.onFailure { err ->
-            Log.w(MEDIA3_STREAM_TAG, "Failed to evict stale OkHttp connections: ${err.message}")
+            Log.w(MEDIA3_STREAM_TAG, "Failed to evict stale OkHttp connections reason=$reason: ${err.message}")
         }
     }
 
@@ -294,6 +294,7 @@ object ClotubeMedia3Factory {
         return ResolvingDataSource.Factory(baseFactory) { dataSpec ->
             val fileId = extractDriveFileId(dataSpec.uri) ?: return@Factory dataSpec
             val totalBytes = fileSizeLookup(fileId)
+                ?: DriveBlockCache.getGlobalLearnedTotalSize("drive:$fileId").takeIf { it > 0L }
             val allowLengthOverride = overrideFileSizeLength()
             if (dataSpec.position == 0L && totalBytes != null) {
                 Log.i(
@@ -343,12 +344,18 @@ object ClotubeMedia3Factory {
     fun createProgressiveMediaSource(
         item: MediaItem,
         dataSourceFactory: DataSource.Factory,
-        useFfmpegExtractor: Boolean = true
+        useFfmpegExtractor: Boolean = true,
+        fileSizeLookup: ((String) -> Long?)? = null
     ): MediaSource {
         return if (useFfmpegExtractor) {
             FfmpegMediaSourceFactory(dataSourceFactory).createMediaSource(item)
         } else {
-            DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item)
+            val extractorsFactory = SeekableMatroskaExtractorsFactory(
+                dataSourceFactory = dataSourceFactory,
+                streamUri = item.localConfiguration?.uri,
+                fileSizeLookup = fileSizeLookup
+            )
+            DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory).createMediaSource(item)
         }
     }
 

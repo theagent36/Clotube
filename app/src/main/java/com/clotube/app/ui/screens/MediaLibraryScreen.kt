@@ -1,6 +1,7 @@
 package com.clotube.app.ui.screens
 
 import androidx.activity.compose.BackHandler
+import com.clotube.app.model.WatchlistMediaType
 import com.clotube.app.model.toMovie
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -109,10 +110,30 @@ import com.clotube.app.viewmodel.VideoViewModel
 fun MediaLibraryScreen(
     viewModel: VideoViewModel,
     onVideoSelected: (DriveVideoFile) -> Unit,
-    onSeriesSelected: (TvSeries) -> Unit = {}
+    onSeriesSelected: (TvSeries) -> Unit = {},
+    onOpenTitleDetail: ((
+        title: String,
+        mediaType: WatchlistMediaType,
+        imdbId: String,
+        tmdbId: Int?,
+        year: String,
+        posterUrl: String,
+        backdropUrl: String,
+        driveMovieId: String,
+        driveSeriesId: String
+    ) -> Unit)? = null
 ) {
     val uiState by viewModel.uiState.collectAsState()
     var isProfileMenuExpanded by remember { mutableStateOf(false) }
+    var librarySearchQuery by remember { mutableStateOf("") }
+    val libraryVideos = remember(uiState.moviesList, uiState.videos, librarySearchQuery) {
+        val base = uiState.moviesList.ifEmpty { uiState.videos }
+        val q = librarySearchQuery.trim()
+        if (q.isBlank()) base else base.filter {
+            it.title.contains(q, ignoreCase = true) ||
+            it.genre.contains(q, ignoreCase = true)
+        }
+    }
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val activity = remember(context) {
@@ -320,8 +341,8 @@ fun MediaLibraryScreen(
                 // Search Bar if expanded
                 if (uiState.isSearchActive) {
                 OutlinedTextField(
-                    value = uiState.searchQuery,
-                    onValueChange = { viewModel.onSearchQueryChanged(it) },
+                    value = librarySearchQuery,
+                    onValueChange = { librarySearchQuery = it },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -404,7 +425,7 @@ fun MediaLibraryScreen(
                         VideoCardSkeleton()
                     }
                 }
-            } else if (uiState.filteredVideos.isEmpty()) {
+            } else if (libraryVideos.isEmpty()) {
                 // Empty state
                 Box(
                     modifier = Modifier
@@ -494,13 +515,31 @@ fun MediaLibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(
-                        items = uiState.filteredVideos,
+                        items = libraryVideos,
                         key = { it.id },
                         contentType = { "video_grid_card" }
                     ) { video ->
                         VideoCardItem(
                             video = video,
-                            onClick = { viewModel.openInspector(video) }
+                            onClick = {
+                                if (onOpenTitleDetail != null) {
+                                    val title = video.displayTitle.ifBlank { video.title }
+                                    val year = Regex("""\b(19\d\d|20\d\d)\b""").find(title)?.value.orEmpty()
+                                    onOpenTitleDetail(
+                                        title,
+                                        WatchlistMediaType.MOVIE,
+                                        "",
+                                        null,
+                                        year,
+                                        video.thumbnailUrl.orEmpty(),
+                                        "",
+                                        video.id,
+                                        ""
+                                    )
+                                } else {
+                                    viewModel.openInspector(video)
+                                }
+                            }
                         )
                     }
                 }
