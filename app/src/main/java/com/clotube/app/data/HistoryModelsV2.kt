@@ -455,13 +455,41 @@ data class WatchHistoryPayloadV2(
             val itemIds = linkedSetOf<String>()
             val seriesResumeIds = linkedSetOf<String>()
 
+            val seriesResumeSuffixes = listOf(
+                "_episode_id",
+                "_season_num",
+                "_episode_num",
+                "_pos_ms",
+                "_dur_ms",
+                "_timestamp",
+                "_series_title",
+                "_episode_title"
+            )
+            val itemKeySuffixes = listOf(
+                "_thumbnail_url",
+                "_series_title",
+                "_episode_num",
+                "_season_num",
+                "_is_watched",
+                "_timestamp",
+                "_series_id",
+                "_fraction",
+                "_title",
+                "_thumb",
+                "_pos",
+                "_dur"
+            )
+
             for (key in entries.keys) {
                 if (key == "watch_history_list_json") continue
                 if (key.startsWith("series_resume_")) {
-                    val sid = key.removePrefix("series_resume_").substringBefore("_")
+                    val rest = key.removePrefix("series_resume_")
+                    val suffix = seriesResumeSuffixes.firstOrNull { rest.endsWith(it) } ?: continue
+                    val sid = rest.removeSuffix(suffix)
                     if (sid.isNotBlank()) seriesResumeIds.add(sid)
                 } else {
-                    val id = key.substringBeforeLast("_")
+                    val suffix = itemKeySuffixes.firstOrNull { key.endsWith(it) } ?: continue
+                    val id = key.removeSuffix(suffix)
                     if (id.isNotBlank() && !id.startsWith("global_") && !id.startsWith("snapshot_") && !id.startsWith("last_global_")) {
                         itemIds.add(id)
                     }
