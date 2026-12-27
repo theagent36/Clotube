@@ -39,18 +39,18 @@ class DriveSyncWorker(
             // 1. Ensure WatchlistManager is initialized
             WatchlistManager.ensureLoaded(applicationContext)
 
-            // 2. Execute direct upload for watch history
+            // 2. Ensure local V3 ledger is loaded, then upload dirty state or pull updates
+            AndroidWatchHistoryManager.ensureArchiveLoaded(applicationContext)
             val historySync = DriveWatchHistorySync.getInstance(applicationContext)
-            val historySuccess = if (AndroidWatchHistoryManager.snapshotEntries().isNotEmpty()) {
-                try {
+            val historySuccess = try {
+                if (AndroidWatchHistoryManager.isLedgerDirty() || AndroidWatchHistoryManager.snapshotLedgerV3().items.isNotEmpty()) {
                     historySync.executeDirectUpload(SyncPriority.CRITICAL_WATCH_STATE)
-                } catch (e: Exception) {
-                    Log.w(TAG, "[DriveSyncWorker] Watch history sync execution error: ${e.message}")
-                    false
+                } else {
+                    historySync.syncFromCloud(force = false)
                 }
-            } else {
-                Log.d(TAG, "[DriveSyncWorker] Volatile watch history empty; skipping overwrite")
-                true
+            } catch (e: Exception) {
+                Log.w(TAG, "[DriveSyncWorker] Watch history sync execution error: ${e.message}")
+                false
             }
 
             // 3. Execute bidirectional Drive sync for watchlist (clotube_watchlist.json)

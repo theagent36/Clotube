@@ -111,12 +111,14 @@ data class ArchivePayloadV2(
     val version: Int = 2,
     val updatedAt: Long = System.currentTimeMillis(),
     val watchedIds: List<String> = emptyList(),
-    val items: List<HistoryItemEntityV2> = emptyList()
+    val items: List<HistoryItemEntityV2> = emptyList(),
+    val latestItemTimestampMs: Long = items.maxOfOrNull { it.timestamp } ?: 0L
 ) {
     fun toJsonString(): String {
         val root = JSONObject()
+        val effectiveUpdatedAt = items.maxOfOrNull { it.timestamp } ?: updatedAt
         root.put("v", version)
-        root.put("updatedAt", updatedAt)
+        root.put("updatedAt", effectiveUpdatedAt)
         val watchedArr = JSONArray()
         watchedIds.filter { it.isNotBlank() }.distinct().sorted().forEach { watchedArr.put(it) }
         root.put("watchedIds", watchedArr)
@@ -167,9 +169,10 @@ data class ArchivePayloadV2(
             val maxItemTs = itemsMap.values.maxOfOrNull { it.timestamp } ?: 0L
             return ArchivePayloadV2(
                 version = v,
-                updatedAt = maxOf(rawUpdatedAt, maxItemTs),
+                updatedAt = if (itemsMap.isNotEmpty()) maxItemTs else maxOf(rawUpdatedAt, maxItemTs),
                 watchedIds = watchedSet.toList(),
-                items = itemsMap.values.sortedByDescending { it.timestamp }
+                items = itemsMap.values.sortedByDescending { it.timestamp },
+                latestItemTimestampMs = maxItemTs
             )
         }
     }
@@ -240,8 +243,16 @@ data class WatchHistoryPayloadV2(
     }
 
     fun prunedToMaxBytes(maxBytes: Int = MAX_ACTIVE_PAYLOAD_BYTES): WatchHistoryPayloadV2 {
+        return prunedToMaxBytesWithOverflow(maxBytes).first
+    }
+
+    fun prunedToMaxBytesWithOverflow(
+        maxBytes: Int = MAX_ACTIVE_PAYLOAD_BYTES
+    ): Pair<WatchHistoryPayloadV2, List<HistoryItemEntityV2>> {
         val partition = partitionActiveWindow(active)
         var currentActive = partition.activeItems
+        val overflowedByBytes = linkedMapOf<String, HistoryItemEntityV2>()
+        partition.overflowItems.forEach { overflowedByBytes[it.id] = it }
         val pinnedIds = currentActive
             .filter { it.isInProgressForProtection }
             .sortedByDescending { it.timestamp }
@@ -267,7 +278,7 @@ data class WatchHistoryPayloadV2(
 
         var candidate = build()
         if (candidate.toJsonString().toByteArray(Charsets.UTF_8).size <= maxBytes) {
-            return candidate
+            return candidate to overflowedByBytes.values.toList()
         }
 
         // First prune oldest completed active items (non-pinned) whose watched status is preserved in watchedIds
@@ -284,11 +295,12 @@ data class WatchHistoryPayloadV2(
         if (removableCompleted.isNotEmpty()) {
             val activeMutable = currentActive.toMutableList()
             for (oldItem in removableCompleted) {
+                overflowedByBytes[oldItem.id] = oldItem
                 activeMutable.removeAll { it.id == oldItem.id }
                 currentActive = activeMutable.toList()
                 candidate = build()
                 if (candidate.toJsonString().toByteArray(Charsets.UTF_8).size <= maxBytes) {
-                    return candidate
+                    return candidate to overflowedByBytes.values.toList()
                 }
             }
         }
@@ -304,6 +316,7 @@ data class WatchHistoryPayloadV2(
                 if (activeMutable.size <= 1 || candidate.toJsonString().toByteArray(Charsets.UTF_8).size <= maxBytes) {
                     break
                 }
+                activeMutable.firstOrNull { it.id == oldId }?.let { overflowedByBytes[it.id] = it }
                 activeMutable.removeAll { it.id == oldId }
                 currentActive = activeMutable.toList()
                 candidate = build()
@@ -324,12 +337,13 @@ data class WatchHistoryPayloadV2(
         while (currentActive.size > 1 && candidate.toJsonString().toByteArray(Charsets.UTF_8).size > maxBytes) {
             val oldestPinnedIdx = currentActive.indices.minByOrNull { currentActive[it].timestamp } ?: break
             val mutable = currentActive.toMutableList()
-            mutable.removeAt(oldestPinnedIdx)
+            val removed = mutable.removeAt(oldestPinnedIdx)
+            overflowedByBytes[removed.id] = removed
             currentActive = mutable.toList()
             candidate = build()
         }
 
-        return candidate
+        return candidate to overflowedByBytes.values.toList()
     }
 
     companion object {

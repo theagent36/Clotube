@@ -14,6 +14,7 @@ import com.google.api.client.http.javanet.NetHttpTransport
 import com.google.api.client.json.gson.GsonFactory
 import com.google.api.services.drive.Drive
 import com.google.api.services.drive.DriveScopes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,6 +54,7 @@ class DriveWatchHistorySync(private val context: Context) {
 
     private val appContext: Context = context.applicationContext
     val syncScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val cachedV3FileId = AtomicReference<String?>(null)
     private val cachedActiveFileId = AtomicReference<String?>(null)
     private val cachedArchiveFileId = AtomicReference<String?>(null)
     private val cachedHistoryFolderId = AtomicReference<String?>(null)
@@ -66,6 +68,7 @@ class DriveWatchHistorySync(private val context: Context) {
     val lastSyncOutcome: StateFlow<CloudHistorySyncOutcome> = _lastSyncOutcome.asStateFlow()
 
     fun invalidateCache() {
+        cachedV3FileId.set(null)
         cachedActiveFileId.set(null)
         cachedArchiveFileId.set(null)
         cachedHistoryFolderId.set(null)
@@ -115,6 +118,66 @@ class DriveWatchHistorySync(private val context: Context) {
         return null
     }
 
+    private fun findAllFilesInHistoryFolder(
+        driveService: Drive,
+        historyFolderId: String,
+        fileName: String
+    ): List<String> {
+        val scopedRes = driveService.files().list()
+            .setQ("'$historyFolderId' in parents and name = '$fileName' and trashed = false")
+            .setOrderBy("modifiedTime desc")
+            .setFields("files(id, parents, modifiedTime)")
+            .setSupportsAllDrives(true)
+            .setIncludeItemsFromAllDrives(true)
+            .setPageSize(20)
+            .execute()
+
+        val scopedIds = scopedRes.files?.mapNotNull { it.id?.takeIf { id -> id.isNotBlank() } }.orEmpty()
+        if (scopedIds.isNotEmpty()) return scopedIds.distinct()
+
+        val globalRes = driveService.files().list()
+            .setQ("name = '$fileName' and trashed = false")
+            .setOrderBy("modifiedTime desc")
+            .setFields("files(id, parents, modifiedTime)")
+            .setSupportsAllDrives(true)
+            .setIncludeItemsFromAllDrives(true)
+            .setPageSize(20)
+            .execute()
+
+        val globalFiles = globalRes.files.orEmpty()
+        globalFiles.firstOrNull()?.parents?.firstOrNull()?.takeIf { it.isNotBlank() }?.let {
+            cachedHistoryFolderId.set(it)
+        }
+        return globalFiles.mapNotNull { it.id?.takeIf { id -> id.isNotBlank() } }.distinct()
+    }
+
+    private fun downloadAndMergeArchiveFiles(
+        driveService: Drive,
+        historyFolderId: String
+    ): ArchivePayloadV2? {
+        val discoveredIds = linkedSetOf<String>()
+        cachedArchiveFileId.get()?.takeIf { it.isNotBlank() }?.let { discoveredIds.add(it) }
+        discoveredIds.addAll(findAllFilesInHistoryFolder(driveService, historyFolderId, ARCHIVE_SYNC_FILE))
+
+        val parsedArchives = mutableListOf<ArchivePayloadV2>()
+        var primaryFileId: String? = null
+        for (id in discoveredIds) {
+            val result = downloadJsonFile(driveService, id)
+            if (result.notFound) {
+                if (id == cachedArchiveFileId.get()) cachedArchiveFileId.set(null)
+                continue
+            }
+            val raw = result.content ?: continue
+            val parsed = runCatching { ArchivePayloadV2.fromJsonString(raw) }.getOrNull() ?: continue
+            if (primaryFileId == null) primaryFileId = id
+            parsedArchives.add(parsed)
+        }
+        if (primaryFileId != null) {
+            cachedArchiveFileId.set(primaryFileId)
+        }
+        return if (parsedArchives.isEmpty()) null else mergeArchivePayloads(parsedArchives)
+    }
+
     private data class DownloadResult(
         val content: String?,
         val notFound: Boolean
@@ -155,9 +218,90 @@ class DriveWatchHistorySync(private val context: Context) {
         return downloadJsonFile(driveService, freshId).content
     }
 
+    private data class RawDownloadResult(
+        val bytes: ByteArray?,
+        val notFound: Boolean
+    )
+
+    private fun downloadRawBytes(driveService: Drive, fileId: String): RawDownloadResult {
+        return try {
+            val out = ByteArrayOutputStream()
+            driveService.files().get(fileId)
+                .setSupportsAllDrives(true)
+                .executeMediaAndDownloadTo(out)
+            val data = out.toByteArray()
+            RawDownloadResult(data.takeIf { it.isNotEmpty() }, notFound = false)
+        } catch (e: GoogleJsonResponseException) {
+            if (e.statusCode == 404) RawDownloadResult(null, notFound = true) else throw e
+        }
+    }
+
+    private data class RemoteV3FetchResult(
+        val primaryFileId: String?,
+        val fileCount: Int,
+        val mergedLedger: HistoryLedgerPayloadV3?
+    )
+
+    private fun downloadAndMergeV3Files(
+        driveService: Drive,
+        historyFolderId: String
+    ): RemoteV3FetchResult {
+        val discoveredIds = linkedSetOf<String>()
+        cachedV3FileId.get()?.takeIf { it.isNotBlank() }?.let { discoveredIds.add(it) }
+        discoveredIds.addAll(findAllFilesInHistoryFolder(driveService, historyFolderId, HistoryLedgerV3.CLOUD_FILE_NAME))
+
+        var primaryId: String? = null
+        var validCount = 0
+        var merged: HistoryLedgerPayloadV3? = null
+        for (id in discoveredIds) {
+            val result = downloadRawBytes(driveService, id)
+            if (result.notFound) {
+                if (id == cachedV3FileId.get()) cachedV3FileId.set(null)
+                continue
+            }
+            val bytes = result.bytes ?: continue
+            val parsed = runCatching { HistoryLedgerV3.decodeAuto(bytes) }.getOrNull() ?: continue
+            if (primaryId == null) primaryId = id
+            validCount++
+            merged = if (merged == null) parsed else HistoryLedgerV3.mergeLedgers(merged, parsed)
+        }
+        if (primaryId != null) {
+            cachedV3FileId.set(primaryId)
+        }
+        return RemoteV3FetchResult(primaryId, validCount, merged)
+    }
+
+    private fun migrateLegacyV2FromDrive(
+        driveService: Drive,
+        historyFolderId: String
+    ): HistoryLedgerPayloadV3? {
+        val activeJson = downloadWithStaleIdRetry(
+            driveService = driveService,
+            historyFolderId = historyFolderId,
+            fileName = ACTIVE_SYNC_FILE,
+            cachedIdRef = cachedActiveFileId
+        )
+        val remoteArchive = downloadAndMergeArchiveFiles(
+            driveService = driveService,
+            historyFolderId = historyFolderId
+        )
+        val activePayload = if (activeJson != null) {
+            runCatching { WatchHistoryPayloadV2.fromJsonString(activeJson) }.getOrNull()
+        } else {
+            null
+        }
+        if (activePayload == null && remoteArchive == null) return null
+        return HistoryLedgerV3.fromV2Sources(
+            activePayload = activePayload,
+            archivePayload = remoteArchive,
+            fallbackDeviceId = AndroidWatchHistoryManager.getLocalDeviceId()
+        )
+    }
+
     /**
-     * Authoritative timestamp-fenced pull & self-healing merge from `clotube/History/clotube_active_sync.json`
-     * and `clotube_archive.json`, reconciled against the local archive store and `ContinueWatchingSnapshotStore`.
+     * Phase 2 V3 conflict-free item-level LWW sync against `clotube/History/clotube_history_v3.json.gz`.
+     * Performs a one-time lossless migration from legacy V2 files if V3 does not yet exist on Drive
+     * (leaving V2 files intact as backup).
      */
     suspend fun syncFromCloud(force: Boolean = false): Boolean = pullAndMerge(appContext, force)
 
@@ -173,7 +317,6 @@ class DriveWatchHistorySync(private val context: Context) {
             return@withContext false
         }
 
-        var shouldHealPushToDrive = false
         try {
             val appCtx = context.applicationContext
             AndroidWatchHistoryManager.ensureArchiveLoaded(appCtx)
@@ -181,318 +324,110 @@ class DriveWatchHistorySync(private val context: Context) {
             val driveService = getDriveService() ?: return@withContext false
             val historyFolderId = resolveHistoryFolderId(driveService)
 
-            val activeJson = downloadWithStaleIdRetry(
-                driveService = driveService,
-                historyFolderId = historyFolderId,
-                fileName = ACTIVE_SYNC_FILE,
-                cachedIdRef = cachedActiveFileId
-            )
-            val archiveJson = downloadWithStaleIdRetry(
-                driveService = driveService,
-                historyFolderId = historyFolderId,
-                fileName = ARCHIVE_SYNC_FILE,
-                cachedIdRef = cachedArchiveFileId
-            )
-
-            val payload = if (activeJson != null) {
-                runCatching { WatchHistoryPayloadV2.fromJsonString(activeJson) }.getOrNull()
-            } else {
-                null
-            }
-            val remoteArchive = if (archiveJson != null) {
-                runCatching { ArchivePayloadV2.fromJsonString(archiveJson) }.getOrNull()
-            } else {
-                null
-            }
-
-            val pendingDeleted = AndroidWatchHistoryManager.snapshotPendingDeletedFromArchiveIds()
-            val mergedArchiveItems = linkedMapOf<String, HistoryItemEntityV2>()
-            AndroidWatchHistoryManager.snapshotArchivedItems().values.forEach { localItem ->
-                if (localItem.id.isNotBlank() && localItem.id !in pendingDeleted) {
-                    val existing = mergedArchiveItems[localItem.id]
-                    if (existing == null || localItem.timestamp >= existing.timestamp) {
-                        mergedArchiveItems[localItem.id] = localItem
-                    }
-                }
-            }
-            remoteArchive?.items.orEmpty().forEach { remoteItem ->
-                if (remoteItem.id.isNotBlank() && remoteItem.id !in pendingDeleted) {
-                    val existing = mergedArchiveItems[remoteItem.id]
-                    if (existing == null || remoteItem.timestamp >= existing.timestamp) {
-                        mergedArchiveItems[remoteItem.id] = remoteItem
-                    }
-                }
-            }
-
-            val mergedWatchedIds = linkedSetOf<String>()
-            AndroidWatchHistoryManager.snapshotArchivedIds()
-                .filter { it.isNotBlank() && it !in pendingDeleted }
-                .forEach { mergedWatchedIds.add(it) }
-            remoteArchive?.watchedIds.orEmpty()
-                .filter { it.isNotBlank() && it !in pendingDeleted }
-                .forEach { mergedWatchedIds.add(it) }
-            payload?.watchedIds.orEmpty()
-                .filter { it.isNotBlank() && it !in pendingDeleted }
-                .forEach { mergedWatchedIds.add(it) }
-            mergedArchiveItems.values.forEach { entity ->
-                if (entity.isWatched || entity.progressFraction >= 0.90f) {
-                    mergedWatchedIds.add(entity.id)
-                }
-            }
-            payload?.active.orEmpty().forEach { entity ->
-                if ((entity.isWatched || entity.progressFraction >= 0.90f) && entity.id !in pendingDeleted) {
-                    mergedWatchedIds.add(entity.id)
-                }
-            }
-
-            // Self-Healing Promotion: move genuinely in-progress archived items back to active window
-            val remoteActiveById = payload?.active.orEmpty().associateBy { it.id }
-            val promotedItems = mutableListOf<HistoryItemEntityV2>()
-            val payloadWatchedSet = payload?.watchedIds?.filter { it.isNotBlank() }?.toSet().orEmpty()
-
-            mergedArchiveItems.values.toList().forEach { item ->
-                val remoteActiveMatch = remoteActiveById[item.id]
-                val completedInRemoteActive = remoteActiveMatch != null &&
-                    (remoteActiveMatch.isWatched || remoteActiveMatch.progressFraction >= 0.90f) &&
-                    remoteActiveMatch.timestamp >= item.timestamp
-                if (item.isInProgressForProtection && !completedInRemoteActive && item.id !in payloadWatchedSet) {
-                    promotedItems.add(item)
-                    mergedArchiveItems.remove(item.id)
-                    mergedWatchedIds.remove(item.id)
-                } else if (remoteActiveMatch != null && (remoteActiveMatch.isWatched || remoteActiveMatch.progressFraction >= 0.90f)) {
-                    if (remoteActiveMatch.timestamp >= item.timestamp) {
-                        mergedArchiveItems[item.id] = remoteActiveMatch
-                        mergedWatchedIds.add(item.id)
-                    }
-                }
-            }
-
-            // Combine remote active items + promoted archive items using LWW, then priority-partition <= 50
-            val combinedActiveMap = linkedMapOf<String, HistoryItemEntityV2>()
-            payload?.active.orEmpty().forEach { entity ->
-                if (entity.id.isNotBlank()) {
-                    val existing = combinedActiveMap[entity.id]
-                    if (existing == null || entity.timestamp >= existing.timestamp) {
-                        combinedActiveMap[entity.id] = entity
-                    }
-                }
-            }
-            promotedItems.forEach { promoted ->
-                val existing = combinedActiveMap[promoted.id]
-                if (existing == null || promoted.timestamp >= existing.timestamp) {
-                    combinedActiveMap[promoted.id] = promoted
-                }
-            }
-
-            val partition = WatchHistoryPayloadV2.partitionActiveWindow(combinedActiveMap.values.toList())
-            partition.overflowItems.forEach { overflow ->
-                val existing = mergedArchiveItems[overflow.id]
-                if (existing == null || overflow.timestamp >= existing.timestamp) {
-                    mergedArchiveItems[overflow.id] = overflow
-                }
-                if (overflow.isWatched || overflow.progressFraction >= 0.90f) {
-                    mergedWatchedIds.add(overflow.id)
-                }
-            }
-
-            val activeIdsAfterPartition = partition.activeItems.map { it.id }.toSet()
-            val promotedIntoActive = promotedItems.any { it.id in activeIdsAfterPartition }
-            shouldHealPushToDrive = promotedIntoActive
-
-            partition.activeItems.filter { it.isInProgressForProtection }.forEach { inProg ->
-                mergedWatchedIds.remove(inProg.id)
-            }
-
-            val effectivePayload = WatchHistoryPayloadV2(
-                version = payload?.version ?: 2,
-                updatedAt = payload?.updatedAt ?: 0L,
-                active = partition.activeItems,
-                resume = payload?.resume.orEmpty(),
-                watchedIds = mergedWatchedIds.toList()
-            )
-
-            val activePayloadTs = WatchHistoryPayloadV2.normalizeTimestampMs(effectivePayload.updatedAt)
-            val activeMaxItemTs = partition.activeItems.maxOfOrNull { WatchHistoryPayloadV2.normalizeTimestampMs(it.timestamp) } ?: 0L
-            val resumeMaxTs = effectivePayload.resume.values.maxOfOrNull { WatchHistoryPayloadV2.normalizeTimestampMs(it.timestamp) } ?: 0L
-            val remoteLatestTs = maxOf(activePayloadTs, activeMaxItemTs, resumeMaxTs, remoteArchive?.updatedAt ?: 0L)
-
-            val activeEntries = parseActiveSyncPayload(effectivePayload, mergedWatchedIds)
+            val v3Fetch = downloadAndMergeV3Files(driveService, historyFolderId)
+            val remoteV3Exists = v3Fetch.mergedLedger != null
+            val remoteLedger = v3Fetch.mergedLedger
+                ?: migrateLegacyV2FromDrive(driveService, historyFolderId)
+                ?: HistoryLedgerPayloadV3()
 
             val profileEmail = ContinueWatchingSnapshotStore.resolveActiveProfileEmail(appCtx)
             val localSnapshot = ContinueWatchingSnapshotStore.loadSnapshot(appCtx, profileEmail)
-            val ramEntries = AndroidWatchHistoryManager.snapshotEntries()
-            val ramLatestTs = AndroidWatchHistoryManager.getLatestTimestampMs()
+            var localLedger = AndroidWatchHistoryManager.snapshotLedgerV3()
+            val localGenBeforeMerge = AndroidWatchHistoryManager.getLedgerGeneration()
+            val localWasDirty = AndroidWatchHistoryManager.isLedgerDirty()
 
-            val localSnapshotIsNewer = localSnapshot.item != null && localSnapshot.updatedAt > remoteLatestTs
-            val localRamIsNewer = ramEntries.isNotEmpty() && ramLatestTs > remoteLatestTs
+            if (localSnapshot.item != null &&
+                localSnapshot.updatedAt > maxOf(localLedger.effectiveUpdatedAt(), remoteLedger.clearedAt)
+            ) {
+                AndroidWatchHistoryManager.seedSnapshotEntryIfNewer(
+                    item = localSnapshot.item,
+                    updatedAt = localSnapshot.updatedAt
+                )
+                localLedger = AndroidWatchHistoryManager.snapshotLedgerV3()
+            }
 
-            if (localSnapshotIsNewer || localRamIsNewer) {
-                // Case B: Local snapshot / RAM progress is newer than Drive; preserve local progress and push up to Drive.
-                var removedFromArchive = false
-                if (ramEntries.isEmpty() && localSnapshot.item != null) {
-                    AndroidWatchHistoryManager.replaceAllFromDrive(
-                        activeEntries = activeEntries,
-                        archiveIds = mergedWatchedIds,
-                        archivedItemList = mergedArchiveItems.values,
-                        context = appCtx
-                    )
-                    removedFromArchive = AndroidWatchHistoryManager.seedSnapshotEntryIfNewer(
-                        item = localSnapshot.item,
-                        updatedAt = localSnapshot.updatedAt
-                    )
-                } else {
-                    AndroidWatchHistoryManager.replaceArchiveFromCloud(
-                        context = appCtx,
-                        items = mergedArchiveItems.values,
-                        watchedIds = mergedWatchedIds
-                    )
-                    if (localSnapshot.item != null && localSnapshot.updatedAt > ramLatestTs) {
-                        removedFromArchive = AndroidWatchHistoryManager.seedSnapshotEntryIfNewer(
-                            item = localSnapshot.item,
-                            updatedAt = localSnapshot.updatedAt
-                        )
-                    }
-                }
+            val merged = HistoryLedgerV3.mergeLedgers(localLedger, remoteLedger)
+            val remoteWasNewer = merged.effectiveUpdatedAt() > localLedger.effectiveUpdatedAt()
+            val shouldUpload = !remoteV3Exists ||
+                v3Fetch.fileCount > 1 ||
+                localWasDirty ||
+                merged.differsFrom(remoteLedger)
 
-                enqueueImmediateWatchState(updateArchive = removedFromArchive || promotedIntoActive)
-                shouldHealPushToDrive = false
-                lastCloudPullTimeMs.set(System.currentTimeMillis())
+            AndroidWatchHistoryManager.applyMergedLedgerV3(
+                context = appCtx,
+                ledger = merged,
+                markDirty = shouldUpload && !remoteV3Exists,
+                persistNow = true
+            )
+
+            val watchedSet = AndroidWatchHistoryManager.getWatchedEpisodeIds()
+            val topPair = ContinueWatchingSnapshotStore.deriveTopInProgressItem(
+                context = appCtx,
+                entries = AndroidWatchHistoryManager.snapshotEntries(),
+                watchedIds = watchedSet,
+                archivedIds = AndroidWatchHistoryManager.snapshotArchivedIds(),
+                archivedItems = AndroidWatchHistoryManager.snapshotArchivedItems(),
+                minPositionMs = 0L
+            )
+            val resolvedTs = merged.effectiveUpdatedAt()
+            if (topPair != null) {
+                ContinueWatchingSnapshotStore.saveSnapshot(
+                    context = appCtx,
+                    profileEmail = profileEmail,
+                    item = topPair.first,
+                    updatedAt = maxOf(resolvedTs, topPair.second)
+                )
                 _lastSyncOutcome.value = CloudHistorySyncOutcome(
                     revision = maxOf(_lastSyncOutcome.value.revision + 1L, System.nanoTime()),
                     succeeded = true,
                     confirmedEmpty = false,
-                    remoteWasNewer = false,
-                    remoteLatestTs = remoteLatestTs
+                    remoteWasNewer = remoteWasNewer,
+                    remoteLatestTs = resolvedTs
                 )
-                Log.i(
-                    TAG,
-                    "Preserved newer local progress over stale Drive (localTs=${maxOf(localSnapshot.updatedAt, ramLatestTs)}, remoteTs=$remoteLatestTs); enqueued upload"
-                )
-                return@withContext true
-            }
-
-            val watchedSet = effectivePayload.watchedIds.filter { it.isNotBlank() }.toSet()
-
-            if (remoteLatestTs > localSnapshot.updatedAt && remoteLatestTs > 0L) {
-                // Case A: Remote Drive V2 state (or promoted archive recovery) is newer than local snapshot
-                AndroidWatchHistoryManager.replaceAllFromDrive(
-                    activeEntries = activeEntries,
-                    archiveIds = mergedWatchedIds,
-                    archivedItemList = mergedArchiveItems.values,
-                    context = appCtx
-                )
-                val topPair = ContinueWatchingSnapshotStore.deriveTopInProgressItem(
-                    context = appCtx,
-                    entries = AndroidWatchHistoryManager.snapshotEntries(),
-                    watchedIds = watchedSet,
-                    archivedIds = AndroidWatchHistoryManager.snapshotArchivedIds(),
-                    archivedItems = AndroidWatchHistoryManager.snapshotArchivedItems(),
-                    minPositionMs = 0L
-                )
-
-                if (topPair != null) {
-                    ContinueWatchingSnapshotStore.saveSnapshot(
-                        context = appCtx,
-                        profileEmail = profileEmail,
-                        item = topPair.first,
-                        updatedAt = maxOf(remoteLatestTs, topPair.second)
-                    )
-                    _lastSyncOutcome.value = CloudHistorySyncOutcome(
-                        revision = maxOf(_lastSyncOutcome.value.revision + 1L, System.nanoTime()),
-                        succeeded = true,
-                        confirmedEmpty = false,
-                        remoteWasNewer = true,
-                        remoteLatestTs = remoteLatestTs
-                    )
-                } else {
-                    ContinueWatchingSnapshotStore.markConfirmedEmpty(
-                        context = appCtx,
-                        profileEmail = profileEmail,
-                        updatedAt = remoteLatestTs
-                    )
-                    _lastSyncOutcome.value = CloudHistorySyncOutcome(
-                        revision = maxOf(_lastSyncOutcome.value.revision + 1L, System.nanoTime()),
-                        succeeded = true,
-                        confirmedEmpty = true,
-                        remoteWasNewer = true,
-                        remoteLatestTs = remoteLatestTs
-                    )
-                }
-            } else if (remoteLatestTs == 0L && mergedArchiveItems.isEmpty() && mergedWatchedIds.isEmpty()) {
-                // Case C: Remote confirms empty and local snapshot has no newer progress
-                AndroidWatchHistoryManager.replaceAllFromDrive(emptyMap(), emptySet(), emptyList(), appCtx)
+            } else {
                 ContinueWatchingSnapshotStore.markConfirmedEmpty(
                     context = appCtx,
                     profileEmail = profileEmail,
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = resolvedTs.takeIf { it > 0L } ?: System.currentTimeMillis()
                 )
                 _lastSyncOutcome.value = CloudHistorySyncOutcome(
                     revision = maxOf(_lastSyncOutcome.value.revision + 1L, System.nanoTime()),
                     succeeded = true,
                     confirmedEmpty = true,
-                    remoteWasNewer = false,
-                    remoteLatestTs = 0L
+                    remoteWasNewer = remoteWasNewer,
+                    remoteLatestTs = resolvedTs
                 )
-            } else {
-                // Timestamps match (remoteLatestTs == localSnapshot.updatedAt): hydrate RAM & archive from Drive
-                AndroidWatchHistoryManager.replaceAllFromDrive(
-                    activeEntries = activeEntries,
-                    archiveIds = mergedWatchedIds,
-                    archivedItemList = mergedArchiveItems.values,
-                    context = appCtx
-                )
-                val topPair = ContinueWatchingSnapshotStore.deriveTopInProgressItem(
-                    context = appCtx,
-                    entries = AndroidWatchHistoryManager.snapshotEntries(),
-                    watchedIds = watchedSet,
-                    archivedIds = AndroidWatchHistoryManager.snapshotArchivedIds(),
-                    archivedItems = AndroidWatchHistoryManager.snapshotArchivedItems(),
-                    minPositionMs = 0L
-                )
-                if (topPair == null) {
-                    ContinueWatchingSnapshotStore.markConfirmedEmpty(
-                        context = appCtx,
-                        profileEmail = profileEmail,
-                        updatedAt = remoteLatestTs.takeIf { it > 0L } ?: System.currentTimeMillis()
-                    )
-                    _lastSyncOutcome.value = CloudHistorySyncOutcome(
-                        revision = maxOf(_lastSyncOutcome.value.revision + 1L, System.nanoTime()),
-                        succeeded = true,
-                        confirmedEmpty = true,
-                        remoteWasNewer = false,
-                        remoteLatestTs = remoteLatestTs
-                    )
-                } else {
-                    if (localSnapshot.item == null) {
-                        ContinueWatchingSnapshotStore.saveSnapshot(
-                            context = appCtx,
-                            profileEmail = profileEmail,
-                            item = topPair.first,
-                            updatedAt = maxOf(remoteLatestTs, topPair.second)
-                        )
-                    }
-                    _lastSyncOutcome.value = CloudHistorySyncOutcome(
-                        revision = maxOf(_lastSyncOutcome.value.revision + 1L, System.nanoTime()),
-                        succeeded = true,
-                        confirmedEmpty = false,
-                        remoteWasNewer = false,
-                        remoteLatestTs = remoteLatestTs
-                    )
-                }
             }
 
-            if (shouldHealPushToDrive) {
-                executeDirectUpload(SyncPriority.CRITICAL_WATCH_STATE, updateArchive = true)
+            if (shouldUpload) {
+                val uploaded = uploadMutex.withLock {
+                    upsertBinaryHistoryFile(
+                        driveService = driveService,
+                        historyFolderId = historyFolderId,
+                        fileName = HistoryLedgerV3.CLOUD_FILE_NAME,
+                        cachedIdRef = cachedV3FileId,
+                        mimeType = "application/gzip",
+                        bytes = HistoryLedgerV3.encodeGzip(merged),
+                        priority = SyncPriority.CRITICAL_WATCH_STATE
+                    )
+                }
+                if (uploaded) {
+                    AndroidWatchHistoryManager.markLedgerUploaded(appCtx, localGenBeforeMerge)
+                }
+            } else if (!localWasDirty && !merged.differsFrom(localLedger)) {
+                AndroidWatchHistoryManager.markLedgerUploaded(appCtx, localGenBeforeMerge)
             }
 
             lastCloudPullTimeMs.set(System.currentTimeMillis())
             Log.i(
                 TAG,
-                "Pulled from Drive: activeEntries=${activeEntries.size}, archivedItems=${mergedArchiveItems.size}, archivedIds=${mergedWatchedIds.size}, promotedFromArchive=$promotedIntoActive, remoteLatestTs=$remoteLatestTs"
+                "V3 LWW sync ok: items=${merged.items.size}, remoteV3=$remoteV3Exists, uploaded=$shouldUpload, clearedAt=${merged.clearedAt}"
             )
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Direct Drive pull failed: ${e.message}", e)
+            Log.e(TAG, "V3 Drive sync failed: ${e.message}", e)
             if (e is GoogleJsonResponseException && (e.statusCode == 401 || e.statusCode == 403)) {
                 onAuthFailureListener?.invoke()
             }
@@ -609,140 +544,139 @@ class DriveWatchHistorySync(private val context: Context) {
         return result
     }
 
+    suspend fun pushClearedLedgerNow(): Boolean {
+        val ok = executeDirectUpload(SyncPriority.CRITICAL_WATCH_STATE, updateArchive = true)
+        if (ok) {
+            runCatching {
+                val driveService = getDriveService() ?: return@runCatching
+                val historyFolderId = resolveHistoryFolderId(driveService)
+                listOf(
+                    ACTIVE_SYNC_FILE to cachedActiveFileId,
+                    ARCHIVE_SYNC_FILE to cachedArchiveFileId
+                ).forEach { (fileName, ref) ->
+                    val id = ref.get() ?: findFileInHistoryFolder(driveService, historyFolderId, fileName)
+                    if (id != null) {
+                        runCatching {
+                            driveService.files().delete(id).setSupportsAllDrives(true).execute()
+                            Log.i(TAG, "Deleted legacy $fileName after V3 clear ($id)")
+                        }
+                    }
+                }
+                cachedActiveFileId.set(null)
+                cachedArchiveFileId.set(null)
+            }
+        }
+        return ok
+    }
+
     /**
-     * Pushes current volatile state directly to clotube/History/clotube_active_sync.json
-     * (and performs an atomic pull-merge-upsert on clotube_archive.json whenever archive state changed
-     * or overflow occurred during priority-protected active window pruning).
+     * Phase 2 V3 upload: persists local ledger atomically first, pre-pulls & CRDT-merges remote
+     * `clotube_history_v3.json.gz` (so Desktop & Android never clobber each other), skips no-op
+     * writes, and uploads GZIP-compressed V3 bytes.
      */
     suspend fun executeDirectUpload(
         priority: SyncPriority = SyncPriority.CRITICAL_WATCH_STATE,
-        updateArchive: Boolean = false
+        @Suppress("UNUSED_PARAMETER") updateArchive: Boolean = false
     ): Boolean = uploadMutex.withLock {
         withContext(NonCancellable + Dispatchers.IO) {
             try {
                 AndroidWatchHistoryManager.ensureArchiveLoaded(appContext)
-                val overflowFromLimit = AndroidWatchHistoryManager.enforceActiveWindowLimit(appContext)
-                val pendingSync = AndroidWatchHistoryManager.consumePendingArchiveSync()
+                AndroidWatchHistoryManager.persistLedgerNow(appContext)
 
                 val driveService = getDriveService() ?: return@withContext false
                 val historyFolderId = resolveHistoryFolderId(driveService)
 
-                val activeSnapshot = AndroidWatchHistoryManager.snapshotEntries()
-                val rawActivePayload = WatchHistoryPayloadV2.fromTypedEntries(activeSnapshot)
-                val partition = WatchHistoryPayloadV2.partitionActiveWindow(rawActivePayload.active)
-                if (partition.overflowItems.isNotEmpty()) {
-                    AndroidWatchHistoryManager.upsertArchivedItems(appContext, partition.overflowItems)
+                val genAtSnapshot = AndroidWatchHistoryManager.getLedgerGeneration()
+                val localLedger = AndroidWatchHistoryManager.snapshotLedgerV3()
+
+                val v3Fetch = downloadAndMergeV3Files(driveService, historyFolderId)
+                val remoteV3Exists = v3Fetch.mergedLedger != null
+                val remoteLedger = v3Fetch.mergedLedger
+                    ?: migrateLegacyV2FromDrive(driveService, historyFolderId)
+                    ?: HistoryLedgerPayloadV3()
+                val merged = HistoryLedgerV3.mergeLedgers(localLedger, remoteLedger)
+
+                if (merged.differsFrom(localLedger)) {
+                    AndroidWatchHistoryManager.applyMergedLedgerV3(
+                        context = appContext,
+                        ledger = merged,
+                        markDirty = false,
+                        persistNow = true
+                    )
                 }
-                val activePayload = rawActivePayload
-                    .copy(active = partition.activeItems)
-                    .prunedToMaxBytes(MAX_ACTIVE_PAYLOAD_BYTES)
 
-                val activePayloadJson = activePayload.toJsonString()
-                val activeMedia = ByteArrayContent.fromString("application/json", activePayloadJson)
+                if (remoteV3Exists && v3Fetch.fileCount == 1 && !merged.differsFrom(remoteLedger)) {
+                    AndroidWatchHistoryManager.markLedgerUploaded(appContext, genAtSnapshot)
+                    lastUploadTime.set(System.currentTimeMillis())
+                    return@withContext true
+                }
 
-                val activeOk = upsertHistoryFile(
+                val gzippedBytes = HistoryLedgerV3.encodeGzip(merged)
+                val ok = upsertBinaryHistoryFile(
                     driveService = driveService,
                     historyFolderId = historyFolderId,
-                    fileName = ACTIVE_SYNC_FILE,
-                    cachedIdRef = cachedActiveFileId,
-                    mediaContent = activeMedia,
+                    fileName = HistoryLedgerV3.CLOUD_FILE_NAME,
+                    cachedIdRef = cachedV3FileId,
+                    mimeType = "application/gzip",
+                    bytes = gzippedBytes,
                     priority = priority
                 )
-
-                val shouldUpdateArchive = updateArchive ||
-                    overflowFromLimit ||
-                    pendingSync ||
-                    partition.overflowItems.isNotEmpty()
-
-                if (shouldUpdateArchive) {
-                    val remoteArchiveJson = downloadWithStaleIdRetry(
-                        driveService = driveService,
-                        historyFolderId = historyFolderId,
-                        fileName = ARCHIVE_SYNC_FILE,
-                        cachedIdRef = cachedArchiveFileId
-                    )
-                    val remoteArchive = if (remoteArchiveJson != null) {
-                        runCatching { ArchivePayloadV2.fromJsonString(remoteArchiveJson) }.getOrNull()
-                    } else {
-                        null
-                    }
-
-                    val activeUnwatchedIds = activePayload.active
-                        .filter { !it.isWatched && it.progressFraction < 0.90f }
-                        .map { it.id }
-                        .toSet()
-                    val pendingDeleted = AndroidWatchHistoryManager.snapshotPendingDeletedFromArchiveIds()
-                    val excludedIds = activeUnwatchedIds + pendingDeleted
-
-                    val mergedItemsMap = linkedMapOf<String, HistoryItemEntityV2>()
-                    remoteArchive?.items.orEmpty().forEach { remoteItem ->
-                        if (remoteItem.id.isNotBlank() && remoteItem.id !in excludedIds) {
-                            val existing = mergedItemsMap[remoteItem.id]
-                            if (existing == null || remoteItem.timestamp >= existing.timestamp) {
-                                mergedItemsMap[remoteItem.id] = remoteItem
-                            }
-                        }
-                    }
-                    AndroidWatchHistoryManager.snapshotArchivedItems().values.forEach { localItem ->
-                        if (localItem.id.isNotBlank() && localItem.id !in excludedIds) {
-                            val existing = mergedItemsMap[localItem.id]
-                            if (existing == null || localItem.timestamp >= existing.timestamp) {
-                                mergedItemsMap[localItem.id] = localItem
-                            }
-                        }
-                    }
-
-                    val mergedWatchedIds = linkedSetOf<String>()
-                    remoteArchive?.watchedIds.orEmpty()
-                        .filter { it.isNotBlank() && it !in excludedIds }
-                        .forEach { mergedWatchedIds.add(it) }
-                    AndroidWatchHistoryManager.snapshotArchivedIds()
-                        .filter { it.isNotBlank() && it !in excludedIds }
-                        .forEach { mergedWatchedIds.add(it) }
-                    mergedItemsMap.values.forEach { item ->
-                        if (item.isWatched || item.progressFraction >= 0.90f) {
-                            mergedWatchedIds.add(item.id)
-                        } else if (item.isInProgressForProtection) {
-                            mergedWatchedIds.remove(item.id)
-                        }
-                    }
-
-                    AndroidWatchHistoryManager.replaceArchiveFromCloud(
-                        context = appContext,
-                        items = mergedItemsMap.values,
-                        watchedIds = mergedWatchedIds
-                    )
-
-                    val archivePayloadJson = ArchivePayloadV2(
-                        version = 2,
-                        updatedAt = System.currentTimeMillis(),
-                        watchedIds = mergedWatchedIds.toList(),
-                        items = mergedItemsMap.values.toList()
-                    ).toJsonString()
-                    val archiveMedia = ByteArrayContent.fromString("application/json", archivePayloadJson)
-                    val archiveOk = upsertHistoryFile(
-                        driveService = driveService,
-                        historyFolderId = historyFolderId,
-                        fileName = ARCHIVE_SYNC_FILE,
-                        cachedIdRef = cachedArchiveFileId,
-                        mediaContent = archiveMedia,
-                        priority = priority
-                    )
-                    if (archiveOk) {
-                        AndroidWatchHistoryManager.clearPendingDeletedFromArchiveIds(pendingDeleted)
-                    }
+                if (ok) {
+                    AndroidWatchHistoryManager.markLedgerUploaded(appContext, genAtSnapshot)
+                    lastUploadTime.set(System.currentTimeMillis())
+                    Log.i(TAG, "V3 upload ok (${gzippedBytes.size} bytes gzipped, ${merged.items.size} items)")
                 }
-
-                lastUploadTime.set(System.currentTimeMillis())
-                activeOk
+                ok
             } catch (e: Exception) {
-                Log.e(TAG, "Direct Drive upload failed: ${e.message}", e)
+                Log.e(TAG, "Direct V3 Drive upload failed: ${e.message}", e)
                 if (e is GoogleJsonResponseException && (e.statusCode == 401 || e.statusCode == 403)) {
                     onAuthFailureListener?.invoke()
                 }
                 false
             }
         }
+    }
+
+    private fun upsertBinaryHistoryFile(
+        driveService: Drive,
+        historyFolderId: String,
+        fileName: String,
+        cachedIdRef: AtomicReference<String?>,
+        mimeType: String,
+        bytes: ByteArray,
+        priority: SyncPriority
+    ): Boolean {
+        val mediaContent = ByteArrayContent(mimeType, bytes)
+        var fileId = cachedIdRef.get() ?: findFileInHistoryFolder(driveService, historyFolderId, fileName)
+        if (fileId != null) {
+            try {
+                driveService.files().update(fileId, null, mediaContent)
+                    .setSupportsAllDrives(true)
+                    .execute()
+                cachedIdRef.set(fileId)
+                Log.i(TAG, "SUCCESS! [${priority.name}] Updated $fileName directly on Drive ($fileId)")
+                return true
+            } catch (e: GoogleJsonResponseException) {
+                if (e.statusCode == 404 || e.statusCode == 403) {
+                    cachedIdRef.set(null)
+                    fileId = null
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        val metadata = com.google.api.services.drive.model.File().apply {
+            name = fileName
+            this.mimeType = mimeType
+            parents = listOf(historyFolderId)
+        }
+        val created = driveService.files().create(metadata, mediaContent)
+            .setSupportsAllDrives(true)
+            .execute()
+        cachedIdRef.set(created.id)
+        Log.i(TAG, "SUCCESS! [${priority.name}] Created $fileName directly on Drive (${created.id})")
+        return true
     }
 
     private fun upsertHistoryFile(
@@ -786,9 +720,15 @@ class DriveWatchHistorySync(private val context: Context) {
     }
 
     fun enqueueImmediateWatchState(updateArchive: Boolean = false) {
+        if (updateArchive) {
+            AndroidWatchHistoryManager.markArchiveDirty()
+        }
         debouncedProgressJob?.cancel()
         syncScope.launch {
-            executeDirectUpload(SyncPriority.CRITICAL_WATCH_STATE, updateArchive = updateArchive)
+            executeDirectUpload(
+                SyncPriority.CRITICAL_WATCH_STATE,
+                updateArchive = updateArchive || AndroidWatchHistoryManager.isArchiveDirty()
+            )
         }
     }
 
@@ -797,19 +737,25 @@ class DriveWatchHistorySync(private val context: Context) {
         if (now - lastUploadTime.get() >= PROGRESS_UPLOAD_INTERVAL_MS) {
             debouncedProgressJob?.cancel()
             syncScope.launch {
-                executeDirectUpload(SyncPriority.TIMESTAMPS_AND_SEEK, updateArchive = false)
+                executeDirectUpload(
+                    SyncPriority.TIMESTAMPS_AND_SEEK,
+                    updateArchive = AndroidWatchHistoryManager.isArchiveDirty()
+                )
             }
             return
         }
         if (debouncedProgressJob?.isActive == true) return
         debouncedProgressJob = syncScope.launch {
             delay(PROGRESS_UPLOAD_INTERVAL_MS)
-            executeDirectUpload(SyncPriority.TIMESTAMPS_AND_SEEK, updateArchive = false)
+            executeDirectUpload(
+                SyncPriority.TIMESTAMPS_AND_SEEK,
+                updateArchive = AndroidWatchHistoryManager.isArchiveDirty()
+            )
         }
     }
 
     fun backupImmediately() {
-        enqueueImmediateWatchState(updateArchive = false)
+        enqueueImmediateWatchState(updateArchive = AndroidWatchHistoryManager.isArchiveDirty())
     }
 
     fun pullFromCloudIfNeeded(force: Boolean = false) {
@@ -825,6 +771,7 @@ class DriveWatchHistorySync(private val context: Context) {
                 val historyFolderId = resolveHistoryFolderId(driveService)
 
                 listOf(
+                    HistoryLedgerV3.CLOUD_FILE_NAME to cachedV3FileId,
                     ACTIVE_SYNC_FILE to cachedActiveFileId,
                     ARCHIVE_SYNC_FILE to cachedArchiveFileId
                 ).forEach { (fileName, ref) ->
@@ -927,14 +874,108 @@ class DriveWatchHistorySync(private val context: Context) {
             this.onAuthFailureListener = listener
         }
 
+        internal fun mergeArchivePayloads(archives: List<ArchivePayloadV2>): ArchivePayloadV2 {
+            val mergedItems = linkedMapOf<String, HistoryItemEntityV2>()
+            val mergedWatched = linkedSetOf<String>()
+            var maxRootTs = 0L
+
+            for (archive in archives) {
+                maxRootTs = maxOf(maxRootTs, archive.updatedAt)
+                archive.watchedIds.filter { it.isNotBlank() }.forEach { mergedWatched.add(it) }
+                archive.items.forEach { item ->
+                    if (item.id.isBlank()) return@forEach
+                    val existing = mergedItems[item.id]
+                    if (existing == null || item.timestamp >= existing.timestamp) {
+                        mergedItems[item.id] = item
+                    }
+                }
+            }
+            mergedItems.values.forEach { item ->
+                if (item.isWatched || item.progressFraction >= 0.90f) {
+                    mergedWatched.add(item.id)
+                } else {
+                    mergedWatched.remove(item.id)
+                }
+            }
+            val maxItemTs = mergedItems.values.maxOfOrNull { it.timestamp } ?: 0L
+            return ArchivePayloadV2(
+                version = 2,
+                updatedAt = if (mergedItems.isNotEmpty()) maxItemTs else maxRootTs,
+                watchedIds = mergedWatched.toList(),
+                items = mergedItems.values.sortedByDescending { it.timestamp },
+                latestItemTimestampMs = maxItemTs
+            )
+        }
+
+        internal fun mergeArchiveForUpload(
+            remoteArchive: ArchivePayloadV2?,
+            localArchivedItems: Map<String, HistoryItemEntityV2>,
+            localArchivedIds: Set<String>,
+            activeItems: List<HistoryItemEntityV2>,
+            overflowItems: List<HistoryItemEntityV2>,
+            pendingDeleted: Set<String>
+        ): Pair<Set<String>, Map<String, HistoryItemEntityV2>> {
+            val mergedItems = linkedMapOf<String, HistoryItemEntityV2>()
+
+            fun upsert(item: HistoryItemEntityV2) {
+                if (item.id.isBlank() || item.id in pendingDeleted) return
+                val existing = mergedItems[item.id]
+                if (existing == null || item.timestamp >= existing.timestamp) {
+                    mergedItems[item.id] = item
+                }
+            }
+
+            remoteArchive?.items.orEmpty().forEach(::upsert)
+            localArchivedItems.values.forEach(::upsert)
+            overflowItems.forEach(::upsert)
+
+            val unwatchedOverrides = mutableSetOf<String>()
+            for (item in activeItems) {
+                if (item.id.isBlank() || item.id in pendingDeleted) continue
+                if (item.isWatched || item.progressFraction >= 0.90f) {
+                    // Mirror completed active items into archive as a durable backup against active truncations
+                    upsert(item)
+                } else {
+                    val existingTs = mergedItems[item.id]?.timestamp ?: 0L
+                    if (item.timestamp >= existingTs) {
+                        mergedItems.remove(item.id)
+                        unwatchedOverrides.add(item.id)
+                    }
+                }
+            }
+
+            val mergedWatched = linkedSetOf<String>()
+            remoteArchive?.watchedIds.orEmpty()
+                .filter { it.isNotBlank() && it !in pendingDeleted && it !in unwatchedOverrides }
+                .forEach { mergedWatched.add(it) }
+            localArchivedIds
+                .filter { it.isNotBlank() && it !in pendingDeleted && it !in unwatchedOverrides }
+                .forEach { mergedWatched.add(it) }
+            overflowItems
+                .filter { it.id.isNotBlank() && it.id !in pendingDeleted && (it.isWatched || it.progressFraction >= 0.90f) }
+                .forEach { mergedWatched.add(it.id) }
+            mergedItems.values.forEach { item ->
+                if (item.isWatched || item.progressFraction >= 0.90f) {
+                    mergedWatched.add(item.id)
+                } else {
+                    mergedWatched.remove(item.id)
+                }
+            }
+
+            return mergedWatched to mergedItems
+        }
+
         fun pushHistoryAsync(
             context: Context,
             force: Boolean = false,
             updateArchive: Boolean = false
         ) {
+            if (updateArchive) {
+                AndroidWatchHistoryManager.markArchiveDirty()
+            }
             val inst = getInstance(context)
             if (force) {
-                inst.enqueueImmediateWatchState(updateArchive = updateArchive)
+                inst.enqueueImmediateWatchState(updateArchive = updateArchive || AndroidWatchHistoryManager.isArchiveDirty())
             } else {
                 inst.enqueueProgressUpdate()
             }
@@ -948,7 +989,7 @@ class DriveWatchHistorySync(private val context: Context) {
         }
 
         fun backupImmediately(context: Context) {
-            getInstance(context).enqueueImmediateWatchState(updateArchive = false)
+            getInstance(context).enqueueImmediateWatchState(updateArchive = AndroidWatchHistoryManager.isArchiveDirty())
         }
     }
 }

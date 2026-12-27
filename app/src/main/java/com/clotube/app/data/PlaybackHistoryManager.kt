@@ -246,7 +246,7 @@ class PlaybackHistoryManager(
     }
 
     fun backupImmediately() {
-        watchHistorySync.enqueueImmediateWatchState(updateArchive = false)
+        watchHistorySync.enqueueImmediateWatchState(updateArchive = AndroidWatchHistoryManager.isArchiveDirty())
     }
 
     fun backupToCloudImmediately() {
@@ -1082,6 +1082,8 @@ class PlaybackHistoryManager(
         syncSnapshotFromRam(now)
 
         if (!isSeries && isFinished) {
+            AndroidWatchHistoryManager.clearPendingArchiveDelete(fileId)
+            AndroidWatchHistoryManager.markArchiveDirty()
             val watchlistUpdated = WatchlistManager.autoMarkMovieWatched(
                 context = appContext,
                 driveId = fileId,
@@ -1092,9 +1094,12 @@ class PlaybackHistoryManager(
             if (watchlistUpdated) {
                 DriveWatchlistSync.getInstance(appContext).pushNow()
             }
+        } else if (isFinished) {
+            AndroidWatchHistoryManager.clearPendingArchiveDelete(fileId)
+            AndroidWatchHistoryManager.markArchiveDirty()
         }
 
-        val shouldUpdateArchive = overflowed || AndroidWatchHistoryManager.consumePendingArchiveSync()
+        val shouldUpdateArchive = overflowed || AndroidWatchHistoryManager.isArchiveDirty()
         if (immediateCloudSync || isFinished || shouldUpdateArchive) {
             watchHistorySync.executeDirectUpload(
                 priority = SyncPriority.CRITICAL_WATCH_STATE,
@@ -1352,9 +1357,11 @@ class PlaybackHistoryManager(
                 DriveWatchlistSync.getInstance(appContext).pushNow()
             }
         }
+        AndroidWatchHistoryManager.clearPendingArchiveDelete(fileId)
+        AndroidWatchHistoryManager.markArchiveDirty()
         watchHistorySync.executeDirectUpload(
             priority = SyncPriority.CRITICAL_WATCH_STATE,
-            updateArchive = overflowed || AndroidWatchHistoryManager.consumePendingArchiveSync()
+            updateArchive = overflowed || AndroidWatchHistoryManager.isArchiveDirty()
         )
     }
 
@@ -1494,13 +1501,17 @@ class PlaybackHistoryManager(
                 }
             }
         }
+        episodes.forEach { ep ->
+            AndroidWatchHistoryManager.clearPendingArchiveDelete(ep.id)
+        }
+        AndroidWatchHistoryManager.markArchiveDirty()
         episodes.lastOrNull()?.let { lastEp ->
             AndroidWatchHistoryManager.cleanupSeriesResumePointerIfNeeded(seriesId, lastEp.id, appContext)
         }
         syncSnapshotFromRam(now)
         watchHistorySync.executeDirectUpload(
             priority = SyncPriority.CRITICAL_WATCH_STATE,
-            updateArchive = overflowed || AndroidWatchHistoryManager.consumePendingArchiveSync()
+            updateArchive = overflowed || AndroidWatchHistoryManager.isArchiveDirty()
         )
     }
 
@@ -1512,6 +1523,9 @@ class PlaybackHistoryManager(
         if (episodes.isEmpty()) return@withContext
         val now = System.currentTimeMillis()
         val epIdSet = episodes.map { it.id }.toSet()
+        episodes.forEach { ep ->
+            AndroidWatchHistoryManager.recordPendingArchiveDelete(ep.id)
+        }
         val overflowed = AndroidWatchHistoryManager.updateEntries(appContext) {
             episodes.forEach { ep ->
                 this["${ep.id}_is_watched"] = AndroidTypedEntry("boolean", false)
@@ -1530,7 +1544,7 @@ class PlaybackHistoryManager(
         syncSnapshotFromRam(now)
         watchHistorySync.executeDirectUpload(
             priority = SyncPriority.CRITICAL_WATCH_STATE,
-            updateArchive = overflowed || AndroidWatchHistoryManager.consumePendingArchiveSync()
+            updateArchive = overflowed || AndroidWatchHistoryManager.isArchiveDirty()
         )
     }
 
@@ -1548,6 +1562,8 @@ class PlaybackHistoryManager(
             AndroidWatchHistoryManager.getArchivedItem(episodeId) != null
         if (wasArchived) {
             AndroidWatchHistoryManager.removeEntriesForMedia(episodeId, null, appContext)
+        } else {
+            AndroidWatchHistoryManager.recordPendingArchiveDelete(episodeId)
         }
 
         val overflowed = AndroidWatchHistoryManager.updateEntries(appContext) {
@@ -1572,7 +1588,7 @@ class PlaybackHistoryManager(
         syncSnapshotFromRam(now)
         watchHistorySync.executeDirectUpload(
             priority = SyncPriority.CRITICAL_WATCH_STATE,
-            updateArchive = wasArchived || overflowed || AndroidWatchHistoryManager.consumePendingArchiveSync()
+            updateArchive = wasArchived || overflowed || AndroidWatchHistoryManager.isArchiveDirty()
         )
     }
 
@@ -1610,6 +1626,8 @@ class PlaybackHistoryManager(
             AndroidWatchHistoryManager.getArchivedItem(episodeId) != null
         if (wasArchived) {
             AndroidWatchHistoryManager.removeEntriesForMedia(episodeId, null, appContext)
+        } else {
+            AndroidWatchHistoryManager.recordPendingArchiveDelete(episodeId)
         }
 
         val overflowed = AndroidWatchHistoryManager.updateEntries(appContext) {
@@ -1622,7 +1640,7 @@ class PlaybackHistoryManager(
         syncSnapshotFromRam(now)
         watchHistorySync.executeDirectUpload(
             priority = SyncPriority.CRITICAL_WATCH_STATE,
-            updateArchive = wasArchived || overflowed || AndroidWatchHistoryManager.consumePendingArchiveSync()
+            updateArchive = wasArchived || overflowed || AndroidWatchHistoryManager.isArchiveDirty()
         )
     }
 
@@ -1659,7 +1677,7 @@ class PlaybackHistoryManager(
             syncSnapshotFromRam()
             watchHistorySync.executeDirectUpload(
                 priority = SyncPriority.CRITICAL_WATCH_STATE,
-                updateArchive = removedFromArchive || AndroidWatchHistoryManager.consumePendingArchiveSync()
+                updateArchive = removedFromArchive || AndroidWatchHistoryManager.isArchiveDirty()
             )
         }
 
@@ -1668,15 +1686,15 @@ class PlaybackHistoryManager(
     suspend fun deleteHistoryItem(fileId: String) = deleteItemHistory(fileId)
 
     suspend fun clearEntireWatchHistory() = withContext(NonCancellable + Dispatchers.IO) {
-        AndroidWatchHistoryManager.clearInMemory(appContext)
+        AndroidWatchHistoryManager.clearAllHistoryWithWatermark(appContext)
         val profileEmail = ContinueWatchingSnapshotStore.resolveActiveProfileEmail(appContext)
         ContinueWatchingSnapshotStore.clearSnapshot(appContext, profileEmail)
         AndroidWatchHistoryManager.notifyLocalInProgressCleared()
-        val deletedFromDrive = watchHistorySync.deleteRemoteHistoryFiles()
-        if (deletedFromDrive) {
-            Log.i("ClotubeSync", "All watch history wiped in RAM and removed from Drive")
+        val clearedOnDrive = watchHistorySync.pushClearedLedgerNow()
+        if (clearedOnDrive) {
+            Log.i("ClotubeSync", "All watch history cleared with V3 watermark locally and on Drive")
         } else {
-            Log.w("ClotubeSync", "RAM watch history wiped, but failed to delete files from Drive")
+            Log.w("ClotubeSync", "Watch history cleared locally with V3 watermark; pending Drive push on reconnect")
         }
     }
 

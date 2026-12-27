@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class AndroidTypedEntry(
     val type: String,
@@ -27,8 +27,252 @@ object AndroidWatchHistoryManager {
     private val volatileEntries = ConcurrentHashMap<String, AndroidTypedEntry>()
     private val archivedWatchedIds = ConcurrentHashMap.newKeySet<String>()
     private val archivedItems = ConcurrentHashMap<String, HistoryItemEntityV2>()
-    private val pendingDeletedFromArchiveIds = ConcurrentHashMap.newKeySet<String>()
-    private val pendingArchiveSync = AtomicBoolean(false)
+    private val pendingDeletedFromArchiveIds = ConcurrentHashMap<String, Long>()
+    private val archiveGeneration = AtomicLong(0L)
+    private val lastUploadedArchiveGeneration = AtomicLong(0L)
+    private val v3Items = ConcurrentHashMap<String, HistoryRecordV3>()
+    private val clearedAtMs = AtomicLong(0L)
+    private val lastIssuedTsMs = AtomicLong(0L)
+    @Volatile
+    private var localDeviceId: String = HistoryLedgerV3.generateDeviceId("a")
+
+    private fun nextMutationTimestampMs(): Long {
+        val base = maxOf(System.currentTimeMillis(), clearedAtMs.get() + 1L)
+        return lastIssuedTsMs.updateAndGet { prev -> maxOf(base, prev + 1L) }
+    }
+
+    fun getLocalDeviceId(): String = localDeviceId
+
+    fun getLedgerGeneration(): Long = getArchiveGeneration()
+
+    fun isLedgerDirty(): Boolean = isArchiveDirty()
+
+    fun markLedgerDirty(): Long = markArchiveDirty()
+
+    fun markLedgerUploaded(context: Context?, uploadedGeneration: Long) {
+        markArchiveUploaded(uploadedGeneration)
+        if (context != null) {
+            persistLedgerNow(context)
+        }
+    }
+
+    fun snapshotLedgerV3(): HistoryLedgerPayloadV3 = synchronized(entriesLock) {
+        val itemsCopy = HashMap<String, HistoryRecordV3>(v3Items)
+        val cleared = clearedAtMs.get()
+        val maxTs = itemsCopy.values.maxOfOrNull { HistoryLedgerV3.normalizeEpochMs(it.ts) } ?: 0L
+        HistoryLedgerPayloadV3(
+            v = HistoryLedgerV3.SCHEMA_VERSION,
+            schema = HistoryLedgerV3.SCHEMA_NAME,
+            updatedAt = maxOf(cleared, maxTs),
+            clearedAt = cleared,
+            items = itemsCopy
+        )
+    }
+
+    private fun mirrorV3RecordToLegacyMapsLocked(id: String, record: HistoryRecordV3) {
+        if (id.isBlank()) return
+        if (record.del) {
+            archivedWatchedIds.remove(id)
+            archivedItems.remove(id)
+            volatileEntries.keys.filter { it.startsWith("${id}_") }.forEach { volatileEntries.remove(it) }
+            return
+        }
+        val ts = HistoryLedgerV3.normalizeEpochMs(record.ts)
+        val dur = record.d.coerceAtLeast(0L)
+        val pos = record.p.coerceAtLeast(0L)
+        val isWatched = record.isWatchedEffective
+        val frac = if (isWatched) 1.0f else if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+
+        volatileEntries["${id}_title"] = AndroidTypedEntry("string", record.t)
+        volatileEntries["${id}_pos"] = AndroidTypedEntry("long", pos)
+        volatileEntries["${id}_dur"] = AndroidTypedEntry("long", dur)
+        volatileEntries["${id}_fraction"] = AndroidTypedEntry("float", frac)
+        volatileEntries["${id}_timestamp"] = AndroidTypedEntry("long", ts)
+        volatileEntries["${id}_is_watched"] = AndroidTypedEntry("boolean", isWatched)
+        volatileEntries["${id}_is_series"] = AndroidTypedEntry("boolean", record.isSeries)
+        if (!record.sid.isNullOrBlank()) {
+            volatileEntries["${id}_series_id"] = AndroidTypedEntry("string", record.sid)
+        }
+        if (record.st.isNotBlank()) {
+            volatileEntries["${id}_series_title"] = AndroidTypedEntry("string", record.st)
+        }
+        if (record.sn > 0) volatileEntries["${id}_season_num"] = AndroidTypedEntry("int", record.sn)
+        if (record.en > 0) volatileEntries["${id}_episode_num"] = AndroidTypedEntry("int", record.en)
+        if (record.thumb.isNotBlank()) {
+            volatileEntries["${id}_thumbnail_url"] = AndroidTypedEntry("string", record.thumb)
+            volatileEntries["${id}_thumb"] = AndroidTypedEntry("string", record.thumb)
+        }
+        if (isWatched) {
+            archivedWatchedIds.add(id)
+        } else {
+            archivedWatchedIds.remove(id)
+        }
+        archivedItems.remove(id)
+    }
+
+    private fun refreshSeriesResumeProjectionLocked(seriesId: String?) {
+        if (seriesId.isNullOrBlank()) return
+        val prefix = "series_resume_${seriesId}_"
+        volatileEntries.keys.filter { it.startsWith(prefix) }.forEach { volatileEntries.remove(it) }
+        val resolved = HistoryLedgerV3.resolveSeriesResume(v3Items, seriesId) ?: return
+        val (epId, rec) = resolved
+        val frac = if (rec.d > 0L) (rec.p.toFloat() / rec.d.toFloat()).coerceIn(0f, 1f) else 0f
+        volatileEntries["${prefix}episode_id"] = AndroidTypedEntry("string", epId)
+        volatileEntries["${prefix}season_num"] = AndroidTypedEntry("int", rec.sn.coerceAtLeast(1))
+        volatileEntries["${prefix}episode_num"] = AndroidTypedEntry("int", rec.en.coerceAtLeast(1))
+        volatileEntries["${prefix}pos_ms"] = AndroidTypedEntry("long", rec.p)
+        volatileEntries["${prefix}dur_ms"] = AndroidTypedEntry("long", rec.d)
+        volatileEntries["${prefix}fraction"] = AndroidTypedEntry("float", frac)
+        volatileEntries["${prefix}timestamp"] = AndroidTypedEntry("long", HistoryLedgerV3.normalizeEpochMs(rec.ts))
+        if (rec.t.isNotBlank()) volatileEntries["${prefix}episode_title"] = AndroidTypedEntry("string", rec.t)
+        if (rec.st.isNotBlank()) volatileEntries["${prefix}series_title"] = AndroidTypedEntry("string", rec.st)
+        if (rec.thumb.isNotBlank()) {
+            volatileEntries["${prefix}thumbnail_url"] = AndroidTypedEntry("string", rec.thumb)
+            volatileEntries["${prefix}thumb"] = AndroidTypedEntry("string", rec.thumb)
+        }
+    }
+
+    private fun applyLedgerLocked(ledger: HistoryLedgerPayloadV3) {
+        clearedAtMs.set(HistoryLedgerV3.normalizeEpochMs(ledger.clearedAt))
+        v3Items.clear()
+        volatileEntries.clear()
+        archivedWatchedIds.clear()
+        archivedItems.clear()
+
+        val touchedSeriesIds = LinkedHashSet<String>()
+        var maxTs = clearedAtMs.get()
+        for ((id, rec) in ledger.items) {
+            if (id.isBlank()) continue
+            val normTs = HistoryLedgerV3.normalizeEpochMs(rec.ts)
+            if (clearedAtMs.get() > 0L && normTs <= clearedAtMs.get()) continue
+            val normalized = rec.copy(ts = normTs)
+            v3Items[id] = normalized
+            if (normTs > maxTs) maxTs = normTs
+            mirrorV3RecordToLegacyMapsLocked(id, normalized)
+            if (!normalized.del && !normalized.sid.isNullOrBlank()) {
+                touchedSeriesIds.add(normalized.sid)
+            }
+        }
+        for (sid in touchedSeriesIds) {
+            refreshSeriesResumeProjectionLocked(sid)
+        }
+        if (maxTs > 0L) {
+            volatileEntries["global_latest_timestamp"] = AndroidTypedEntry("long", maxTs)
+            lastIssuedTsMs.updateAndGet { prev -> maxOf(prev, maxTs) }
+        }
+    }
+
+    fun applyMergedLedgerV3(
+        context: Context?,
+        ledger: HistoryLedgerPayloadV3,
+        markDirty: Boolean = false,
+        persistNow: Boolean = true
+    ) {
+        synchronized(entriesLock) {
+            applyLedgerLocked(ledger)
+            if (markDirty) {
+                markArchiveDirty()
+            }
+        }
+        if (persistNow && context != null) {
+            persistLedgerNow(context)
+        }
+        bumpRevision()
+    }
+
+    fun persistLedgerNow(context: Context) {
+        val appCtx = context.applicationContext
+        val currentEmail = resolveEmail(appCtx)
+        val snapshot = snapshotLedgerV3()
+        HistoryLedgerDiskStore.saveAtomic(
+            context = appCtx,
+            email = currentEmail,
+            deviceId = localDeviceId,
+            dirty = isLedgerDirty(),
+            ledger = snapshot
+        )
+    }
+
+    private fun syncTouchedEntriesIntoV3Locked(touchedIds: Set<String>) {
+        if (touchedIds.isEmpty()) return
+        val touchedSeriesIds = LinkedHashSet<String>()
+        for (id in touchedIds) {
+            if (id.isBlank() || id.startsWith("series_resume_") || id.startsWith("global_")) continue
+            val hasKeys = volatileEntries.containsKey("${id}_timestamp") ||
+                volatileEntries.containsKey("${id}_is_watched") ||
+                volatileEntries.containsKey("${id}_pos")
+            if (!hasKeys) continue
+
+            val existing = v3Items[id]
+            val title = (volatileEntries["${id}_title"]?.value as? String)?.ifBlank { null } ?: existing?.t.orEmpty()
+            val pos = ((volatileEntries["${id}_pos"]?.value as? Number)?.toLong() ?: existing?.p ?: 0L).coerceAtLeast(0L)
+            val dur = ((volatileEntries["${id}_dur"]?.value as? Number)?.toLong() ?: existing?.d ?: 0L).coerceAtLeast(0L)
+            val frac = (volatileEntries["${id}_fraction"]?.value as? Number)?.toFloat()
+                ?: if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+            val explicitWatched = volatileEntries["${id}_is_watched"]?.value as? Boolean
+            val isWatched = explicitWatched ?: (frac >= 0.90f)
+            val rawTs = HistoryLedgerV3.normalizeEpochMs(
+                (volatileEntries["${id}_timestamp"]?.value as? Number)?.toLong() ?: 0L
+            )
+            val ts = maxOf(rawTs, nextMutationTimestampMs())
+            val sid = (volatileEntries["${id}_series_id"]?.value as? String)?.ifBlank { null } ?: existing?.sid
+            val st = (volatileEntries["${id}_series_title"]?.value as? String)?.ifBlank { null } ?: existing?.st.orEmpty()
+            val sn = ((volatileEntries["${id}_season_num"]?.value as? Number)?.toInt() ?: existing?.sn ?: 0).coerceAtLeast(0)
+            val en = ((volatileEntries["${id}_episode_num"]?.value as? Number)?.toInt() ?: existing?.en ?: 0).coerceAtLeast(0)
+            val thumb = (volatileEntries["${id}_thumbnail_url"]?.value as? String)?.ifBlank { null }
+                ?: (volatileEntries["${id}_thumb"]?.value as? String)?.ifBlank { null }
+                ?: existing?.thumb.orEmpty()
+            val pc = if (isWatched && (existing == null || !existing.isWatchedEffective)) {
+                (existing?.pc ?: 0) + 1
+            } else {
+                existing?.pc ?: 0
+            }
+            val rec = HistoryRecordV3(
+                p = pos,
+                d = dur,
+                w = isWatched,
+                ts = ts,
+                del = false,
+                sid = sid,
+                sn = sn,
+                en = en,
+                t = title,
+                st = st,
+                thumb = thumb,
+                pc = pc,
+                dev = localDeviceId
+            )
+            v3Items[id] = rec
+            if (isWatched) {
+                archivedWatchedIds.add(id)
+            } else {
+                archivedWatchedIds.remove(id)
+            }
+            archivedItems.remove(id)
+            existing?.sid?.takeIf { it.isNotBlank() }?.let { touchedSeriesIds.add(it) }
+            sid?.takeIf { it.isNotBlank() }?.let { touchedSeriesIds.add(it) }
+        }
+        for (sid in touchedSeriesIds) {
+            refreshSeriesResumeProjectionLocked(sid)
+        }
+    }
+
+    fun clearAllHistoryWithWatermark(context: Context): Long {
+        val now = nextMutationTimestampMs()
+        synchronized(entriesLock) {
+            v3Items.clear()
+            clearedAtMs.set(now)
+            volatileEntries.clear()
+            archivedWatchedIds.clear()
+            archivedItems.clear()
+            pendingDeletedFromArchiveIds.clear()
+            volatileEntries["global_latest_timestamp"] = AndroidTypedEntry("long", now)
+            markArchiveDirty()
+        }
+        persistLedgerNow(context)
+        bumpRevision()
+        return now
+    }
 
     private val entriesLock = Any()
     private val archiveDiskLock = Any()
@@ -52,17 +296,47 @@ object AndroidWatchHistoryManager {
         _localMutationClearedInProgressRevision.value = maxOf(_localMutationClearedInProgressRevision.value + 1L, System.nanoTime())
     }
 
-    fun consumePendingArchiveSync(): Boolean = pendingArchiveSync.getAndSet(false)
+    fun getArchiveGeneration(): Long = archiveGeneration.get()
+
+    fun isArchiveDirty(): Boolean = archiveGeneration.get() > lastUploadedArchiveGeneration.get()
+
+    fun markArchiveDirty(): Long = archiveGeneration.incrementAndGet()
+
+    /**
+     * Kept for backwards compatibility — intentionally non-destructive so failed or cancelled
+     * uploads never clear the dirty flag before Drive confirms the archive write.
+     */
+    fun consumePendingArchiveSync(): Boolean = isArchiveDirty()
 
     fun markPendingArchiveSync() {
-        pendingArchiveSync.set(true)
+        markArchiveDirty()
     }
 
-    fun snapshotPendingDeletedFromArchiveIds(): Set<String> = HashSet(pendingDeletedFromArchiveIds)
+    fun recordPendingArchiveDelete(mediaId: String) {
+        if (mediaId.isBlank()) return
+        val gen = markArchiveDirty()
+        pendingDeletedFromArchiveIds[mediaId] = gen
+    }
+
+    fun clearPendingArchiveDelete(mediaId: String) {
+        if (mediaId.isBlank()) return
+        pendingDeletedFromArchiveIds.remove(mediaId)
+    }
+
+    fun snapshotPendingArchiveDeletes(): Map<String, Long> = HashMap(pendingDeletedFromArchiveIds)
+
+    fun snapshotPendingDeletedFromArchiveIds(): Set<String> = HashSet(pendingDeletedFromArchiveIds.keys)
+
+    fun markArchiveUploaded(uploadedGeneration: Long, acknowledgedDeletes: Map<String, Long> = emptyMap()) {
+        lastUploadedArchiveGeneration.updateAndGet { current -> maxOf(current, uploadedGeneration) }
+        for ((id, gen) in acknowledgedDeletes) {
+            pendingDeletedFromArchiveIds.remove(id, gen)
+        }
+    }
 
     fun clearPendingDeletedFromArchiveIds(ids: Collection<String>) {
         if (ids.isNotEmpty()) {
-            pendingDeletedFromArchiveIds.removeAll(ids.toSet())
+            ids.forEach { pendingDeletedFromArchiveIds.remove(it) }
         }
     }
 
@@ -125,29 +399,38 @@ object AndroidWatchHistoryManager {
                 archiveLoaded = false
             }
             try {
+                val envelope = HistoryLedgerDiskStore.load(appCtx, currentEmail)
+                if (envelope != null) {
+                    localDeviceId = envelope.deviceId
+                    synchronized(entriesLock) {
+                        applyLedgerLocked(envelope.ledger)
+                        if (envelope.dirty) {
+                            val dirtyGen = archiveGeneration.incrementAndGet()
+                            lastUploadedArchiveGeneration.set(dirtyGen - 1L)
+                        } else {
+                            lastUploadedArchiveGeneration.set(archiveGeneration.get())
+                        }
+                    }
+                    return
+                }
+
+                // One-time migration from legacy local watch_history_archive.json into history_v3_ledger.json
                 val file = getArchiveFile(appCtx, currentEmail)
                 if (file.exists() && file.length() > 0L) {
                     val raw = file.readText(Charsets.UTF_8)
                     val parsed = ArchivePayloadV2.fromJsonString(raw)
-                    parsed.items.forEach { entity ->
-                        if (entity.id.isNotBlank()) {
-                            val existing = archivedItems[entity.id]
-                            if (existing == null || entity.timestamp >= existing.timestamp) {
-                                archivedItems[entity.id] = entity
-                            }
-                            if (entity.isWatched || entity.progressFraction >= 0.90f) {
-                                archivedWatchedIds.add(entity.id)
-                            }
-                        }
+                    val migrated = HistoryLedgerV3.fromV2Sources(
+                        activePayload = null,
+                        archivePayload = parsed,
+                        fallbackDeviceId = localDeviceId
+                    )
+                    synchronized(entriesLock) {
+                        applyLedgerLocked(migrated)
                     }
-                    parsed.watchedIds.forEach { id ->
-                        if (id.isNotBlank() && archivedItems[id]?.isInProgressForProtection != true) {
-                            archivedWatchedIds.add(id)
-                        }
-                    }
+                    persistLedgerNow(appCtx)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed loading local watch history archive: ${e.message}")
+                Log.w(TAG, "Failed loading local watch history ledger/archive: ${e.message}")
             } finally {
                 loadedArchiveProfileKey = currentProfileKey
                 archiveLoaded = true
@@ -160,7 +443,8 @@ object AndroidWatchHistoryManager {
         synchronized(entriesLock) {
             volatileEntries.clear()
             pendingDeletedFromArchiveIds.clear()
-            pendingArchiveSync.set(false)
+            archiveGeneration.set(0L)
+            lastUploadedArchiveGeneration.set(0L)
             synchronized(archiveDiskLock) {
                 archivedWatchedIds.clear()
                 archivedItems.clear()
@@ -182,11 +466,13 @@ object AndroidWatchHistoryManager {
                 if (parent != null && !parent.exists()) {
                     parent.mkdirs()
                 }
+                val maxItemTs = archivedItems.values.maxOfOrNull { it.timestamp } ?: 0L
                 val payload = ArchivePayloadV2(
                     version = 2,
-                    updatedAt = System.currentTimeMillis(),
+                    updatedAt = maxItemTs,
                     watchedIds = archivedWatchedIds.toList(),
-                    items = archivedItems.values.toList()
+                    items = archivedItems.values.toList(),
+                    latestItemTimestampMs = maxItemTs
                 ).toJsonString()
                 val tempFile = File(parent, "$ARCHIVE_DISK_FILE_NAME.tmp")
                 tempFile.writeText(payload, Charsets.UTF_8)
@@ -238,8 +524,11 @@ object AndroidWatchHistoryManager {
                 pendingDeletedFromArchiveIds.remove(wid)
             }
         }
-        if (changed && context != null) {
-            persistArchiveToDisk(context)
+        if (changed) {
+            markArchiveDirty()
+            if (context != null) {
+                persistArchiveToDisk(context)
+            }
         }
     }
 
@@ -311,41 +600,9 @@ object AndroidWatchHistoryManager {
         target.keys.filter { it.startsWith(prefix) }.forEach { target.remove(it) }
     }
 
-    private fun enforceActiveWindowLimitLocked(context: Context?): Boolean {
-        val allActive = WatchHistoryPayloadV2.fromTypedEntries(volatileEntries).active
-        val partition = WatchHistoryPayloadV2.partitionActiveWindow(allActive)
-        if (partition.overflowItems.isEmpty()) {
-            return false
-        }
-
-        val overflowIds = partition.overflowItems.map { it.id }.toHashSet()
-        val keysToRemove = volatileEntries.keys.filter { key ->
-            !key.startsWith("series_resume_") &&
-                !key.startsWith("global_") &&
-                overflowIds.any { oid -> key.startsWith("${oid}_") }
-        }
-        keysToRemove.forEach { volatileEntries.remove(it) }
-
-        // If a series_resume pointer still pointed to a completed overflowed episode, clean it up.
-        val resumeEpKeys = volatileEntries.keys.filter {
-            it.startsWith("series_resume_") && it.endsWith("_episode_id")
-        }
-        for (epKey in resumeEpKeys) {
-            val sid = epKey.removePrefix("series_resume_").removeSuffix("_episode_id")
-            val epId = (volatileEntries[epKey]?.value as? String)?.trim().orEmpty()
-            if (epId in overflowIds) {
-                val overflowEntity = partition.overflowItems.firstOrNull { it.id == epId }
-                if (overflowEntity != null && (overflowEntity.isWatched || overflowEntity.progressFraction >= 0.90f)) {
-                    volatileEntries.keys.filter { it.startsWith("series_resume_${sid}_") }.forEach {
-                        volatileEntries.remove(it)
-                    }
-                }
-            }
-        }
-
-        upsertArchivedItems(context, partition.overflowItems)
-        pendingArchiveSync.set(true)
-        return true
+    private fun enforceActiveWindowLimitLocked(@Suppress("UNUSED_PARAMETER") context: Context?): Boolean {
+        // Phase 2 V3: No 50-item active-window eviction. All items stay permanently in v3Items & RAM.
+        return false
     }
 
     fun enforceActiveWindowLimit(context: Context? = null): Boolean {
@@ -460,9 +717,11 @@ object AndroidWatchHistoryManager {
             }
         }
 
-        if (archiveTouched && context != null) {
-            persistArchiveToDisk(context)
-            pendingArchiveSync.set(true)
+        if (archiveTouched) {
+            markArchiveDirty()
+            if (context != null) {
+                persistArchiveToDisk(context)
+            }
         }
         if (modified) {
             bumpRevision()
@@ -504,7 +763,8 @@ object AndroidWatchHistoryManager {
         if (!needsReseed) return false
 
         val wasArchived = archivedWatchedIds.remove(id) || (archivedItems.remove(id) != null)
-        pendingDeletedFromArchiveIds.remove(id)
+        if (wasArchived) markArchiveDirty()
+        clearPendingArchiveDelete(id)
         val safeTitle = if (item.isSeries) {
             item.episodeTitle.ifBlank { item.displayTitle }
         } else {
@@ -586,7 +846,9 @@ object AndroidWatchHistoryManager {
                 "local_recent_searches.json",
                 "clotube_watchlist.json",
                 "cw_hero_snapshot.json",
-                "cw_shelf_snapshot.json"
+                "cw_shelf_snapshot.json",
+                HistoryLedgerV3.LOCAL_FILE_NAME,
+                "${HistoryLedgerV3.LOCAL_FILE_NAME}.tmp"
             )
             val targetDeleteFiles = setOf(
                 "clotube_watch_history.json",
@@ -706,39 +968,53 @@ object AndroidWatchHistoryManager {
         context: Context? = null,
         mutations: MutableMap<String, AndroidTypedEntry?>.() -> Unit
     ): Boolean {
-        val overflowed = synchronized(entriesLock) {
+        synchronized(entriesLock) {
             val working = HashMap<String, AndroidTypedEntry?>(volatileEntries)
             working.mutations()
+            val touchedIds = LinkedHashSet<String>()
+            val suffixes = listOf(
+                "_title", "_pos", "_dur", "_fraction", "_timestamp",
+                "_is_watched", "_is_series", "_series_id", "_series_title",
+                "_season_num", "_episode_num", "_thumbnail_url", "_thumb"
+            )
+            for (k in working.keys) {
+                if (k.startsWith("series_resume_") || k.startsWith("global_")) continue
+                if (working[k] != volatileEntries[k]) {
+                    val suffix = suffixes.firstOrNull { k.endsWith(it) } ?: continue
+                    touchedIds.add(k.removeSuffix(suffix))
+                }
+            }
             volatileEntries.clear()
             working.forEach { (k, v) ->
                 if (v != null) volatileEntries[k] = v
             }
-            enforceActiveWindowLimitLocked(context)
+            if (touchedIds.isNotEmpty()) {
+                syncTouchedEntriesIntoV3Locked(touchedIds)
+                markArchiveDirty()
+            }
+        }
+        if (context != null) {
+            persistLedgerNow(context)
         }
         bumpRevision()
-        return overflowed
+        return false
     }
 
     fun clearInMemory(context: Context? = null) {
         synchronized(entriesLock) {
+            v3Items.clear()
+            clearedAtMs.set(0L)
             volatileEntries.clear()
             archivedWatchedIds.clear()
             archivedItems.clear()
             pendingDeletedFromArchiveIds.clear()
-            pendingArchiveSync.set(false)
+            archiveGeneration.set(0L)
+            lastUploadedArchiveGeneration.set(0L)
         }
         if (context != null) {
-            val appCtx = context.applicationContext
             synchronized(archiveDiskLock) {
-                try {
-                    val currentEmail = resolveEmail(appCtx)
-                    val f = getArchiveFile(appCtx, currentEmail)
-                    val tmp = File(f.parentFile, "$ARCHIVE_DISK_FILE_NAME.tmp")
-                    if (tmp.exists()) tmp.delete()
-                    if (f.exists()) f.delete()
-                    loadedArchiveProfileKey = ProfileManager.sanitizeEmail(currentEmail)
-                } catch (_: Exception) {}
-                archiveLoaded = true
+                archiveLoaded = false
+                loadedArchiveProfileKey = null
             }
         }
         bumpRevision()
@@ -828,12 +1104,14 @@ object AndroidWatchHistoryManager {
         val removedWatchedId = archivedWatchedIds.remove(fileId)
         val removedArchivedItem = archivedItems.remove(fileId) != null
         val wasArchived = removedWatchedId || removedArchivedItem
-        if (!isWatched && wasArchived) {
-            pendingDeletedFromArchiveIds.add(fileId)
-            persistArchiveToDisk(context)
-            pendingArchiveSync.set(true)
-        } else if (isWatched) {
-            pendingDeletedFromArchiveIds.remove(fileId)
+        if (!isWatched) {
+            recordPendingArchiveDelete(fileId)
+            if (wasArchived) {
+                persistArchiveToDisk(context)
+            }
+        } else {
+            clearPendingArchiveDelete(fileId)
+            markArchiveDirty()
         }
 
         val overflowFromUpdate = updateEntries(context) {
@@ -869,7 +1147,7 @@ object AndroidWatchHistoryManager {
         DriveWatchHistorySync.pushHistoryAsync(
             context = context,
             force = true,
-            updateArchive = wasArchived || overflowed
+            updateArchive = wasArchived || overflowed || isArchiveDirty()
         )
     }
 
@@ -903,23 +1181,33 @@ object AndroidWatchHistoryManager {
         seriesId: String?,
         context: Context? = null
     ): Boolean {
-        val removedWatchedId = archivedWatchedIds.remove(mediaId)
-        val removedArchivedItem = archivedItems.remove(mediaId) != null
-        val removedFromArchive = removedWatchedId || removedArchivedItem
-        if (removedFromArchive) {
-            pendingDeletedFromArchiveIds.add(mediaId)
-            pendingArchiveSync.set(true)
-            if (context != null) {
-                persistArchiveToDisk(context)
+        val ts = nextMutationTimestampMs()
+        val removedFromArchive = synchronized(entriesLock) {
+            val existing = v3Items[mediaId]
+            val removedWatchedId = archivedWatchedIds.remove(mediaId)
+            val removedArchivedItem = archivedItems.remove(mediaId) != null
+            val effectiveSid = seriesId?.takeIf { it.isNotBlank() } ?: existing?.sid
+            v3Items[mediaId] = HistoryRecordV3(
+                p = 0L,
+                d = 0L,
+                w = false,
+                ts = ts,
+                del = true,
+                sid = effectiveSid,
+                dev = localDeviceId
+            )
+            volatileEntries.keys.filter { it.startsWith("${mediaId}_") }.forEach { volatileEntries.remove(it) }
+            if (!effectiveSid.isNullOrBlank()) {
+                refreshSeriesResumeProjectionLocked(effectiveSid)
             }
+            markArchiveDirty()
+            removedWatchedId || removedArchivedItem
         }
-        updateEntries(context) {
-            val toDelete = keys.filter { key ->
-                key.startsWith("${mediaId}_") ||
-                    (!seriesId.isNullOrBlank() && key.startsWith("series_resume_${seriesId}_"))
-            }
-            toDelete.forEach { remove(it) }
+        recordPendingArchiveDelete(mediaId)
+        if (context != null) {
+            persistLedgerNow(context)
         }
+        bumpRevision()
         return removedFromArchive
     }
 

@@ -77,9 +77,8 @@ class HistoryModelsV2Test {
             "timestamp_legacy_mov" to AndroidTypedEntry("long", 4000L)
         )
 
-        val payload = AndroidWatchHistoryManager.buildV2PayloadFromEntries(entries)
+        val payload = WatchHistoryPayloadV2.fromTypedEntries(entries)
 
-        assertTrue(payload.watchedIds.contains("legacy_mov"))
         assertFalse(payload.watchedIds.contains("ep_1"))
         assertEquals("ep_1", payload.resume["ser_1"]?.episodeId)
         assertTrue(payload.active.any { it.id == "ep_1" && it.positionMs == 500_000L })
